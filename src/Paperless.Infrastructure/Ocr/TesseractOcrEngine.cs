@@ -13,6 +13,8 @@ namespace Paperless.Infrastructure.Ocr;
 
 public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<TesseractOcrEngine> logger) : IOcrEngine
 {
+    private const int MinimumRecognizedCharacters = 32;
+
     public async Task<OcrExtraction> ExtractAsync(byte[] original, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -41,9 +43,29 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
                 var output = Path.Combine(directory, "recognized");
                 await RequireSuccessAsync(options.Value.TesseractPath,
                     [image, output, "-l", options.Value.Languages, "--oem", "1", "--psm", "3", "txt"], timeout.Token);
+                var recognizedText = output + ".txt";
+                var recognizedCharacters = await CountRecognizedCharactersAsync(
+                    recognizedText, MinimumRecognizedCharacters, timeout.Token);
+                if (recognizedCharacters < MinimumRecognizedCharacters)
+                {
+                    // Sparse-text segmentation can recover rotated certificates missed by the regular page pass.
+                    var sparseOutput = output + "-sparse";
+                    await RequireSuccessAsync(options.Value.TesseractPath,
+                        [image, sparseOutput, "-l", options.Value.Languages, "--oem", "1", "--psm", "12", "txt"], timeout.Token);
+                    var sparseText = sparseOutput + ".txt";
+                    if (await CountRecognizedCharactersAsync(sparseText, recognizedCharacters + 1, timeout.Token) > recognizedCharacters)
+                    {
+                        File.Delete(recognizedText);
+                        recognizedText = sparseText;
+                    }
+                    else
+                    {
+                        File.Delete(sparseText);
+                    }
+                }
                 if (page > 1) text.Append("\n\n");
-                await AppendTextAsync(output + ".txt", text, timeout.Token);
-                File.Delete(output + ".txt");
+                await AppendTextAsync(recognizedText, text, timeout.Token);
+                File.Delete(recognizedText);
                 if (format == "pdf") File.Delete(image);
             }
             return new OcrExtraction(text.ToString().Replace("\0", string.Empty).Trim(), pages, options.Value.Languages);
@@ -117,6 +139,23 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
 
     private static OcrException TextLimitExceeded() =>
         new("OcrTextLimitExceeded", "The recognized text exceeds the configured result limit.", false);
+
+    private static async Task<int> CountRecognizedCharactersAsync(string path, int stopAt, CancellationToken cancellationToken)
+    {
+        await using var stream = File.OpenRead(path);
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
+        var buffer = new char[4096];
+        var recognized = 0;
+        int count;
+        while ((count = await reader.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            for (var index = 0; index < count; index++)
+            {
+                if (char.IsLetterOrDigit(buffer[index]) && ++recognized >= stopAt) return recognized;
+            }
+        }
+        return recognized;
+    }
 
     private static string DetectFormat(byte[] bytes)
     {

@@ -137,6 +137,9 @@ docker compose up --build
 - Direct backend Swagger UI: `http://localhost:8081/swagger/`
 - OpenAPI JSON: `http://localhost/swagger/v1/swagger.json`
 
+The dashboard navbar search queries recognized document text through Elasticsearch as well as titles and filenames.
+Search results can take a short time to appear while OCR and indexing workers process a new upload.
+
 Nginx forwards `/api/` and `/swagger/` to the backend, including the Swagger UI assets and OpenAPI JSON.
 `/swagger` redirects to `/swagger/`. The UI loads its OpenAPI document using a relative URL;
 API requests use the same origin, so no additional CORS configuration is needed.
