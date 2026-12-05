@@ -6,6 +6,7 @@ public sealed class OcrOptions
     public string TesseractPath { get; set; } = "tesseract";
     public string PdfInfoPath { get; set; } = "pdfinfo";
     public string PdfToPpmPath { get; set; } = "pdftoppm";
+    public string PdfToTextPath { get; set; } = "pdftotext";
     public int TimeoutSeconds { get; set; } = 120;
     public int MaxPages { get; set; } = 25;
     public int MaxTextCharacters { get; set; } = 1_000_000;

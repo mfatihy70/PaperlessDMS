@@ -14,6 +14,24 @@ export interface DocumentItem {
   hasFile: boolean;
 }
 
+/** A ranked search match with an optional excerpt from the recognized document text. */
+export interface DocumentSearchHit {
+  document: DocumentItem;
+  score: number;
+  snippet?: string | null;
+}
+
+/** Search may be partial while recently uploaded documents are still being indexed. */
+export interface DocumentSearchResult {
+  items: DocumentSearchHit[];
+  isPartial: boolean;
+}
+
+export interface DocumentTextResult {
+  text: string;
+  hasText: boolean;
+}
+
 export interface CategoryItem {
   id: number;
   name: string;
@@ -44,6 +62,7 @@ export class DocumentService {
   private readonly docsUrl = '/api/documents';
   private readonly catsUrl = '/api/categories';
   private readonly dataChangedSubject = new Subject<DataChangeEvent>();
+  /** Signals successful mutations so views such as navbar search can refresh their results. */
   readonly dataChanged$ = this.dataChangedSubject.asObservable();
 
   constructor(private http: HttpClient) {}
@@ -55,6 +74,17 @@ export class DocumentService {
 
   getDocumentById(id: number): Observable<DocumentItem> {
     return this.http.get<DocumentItem>(`${this.docsUrl}/${id}`);
+  }
+
+  /** Searches indexed OCR text, titles, and filenames through the REST search endpoint. */
+  searchDocuments(query: string, pageSize = 10): Observable<DocumentSearchResult> {
+    return this.http.get<DocumentSearchResult>(`${this.docsUrl}/search`, {
+      params: { q: query, pageSize: String(pageSize) },
+    });
+  }
+
+  getDocumentText(id: number): Observable<DocumentTextResult> {
+    return this.http.get<DocumentTextResult>(`${this.docsUrl}/${id}/text`);
   }
 
   uploadDocument(file: File, categoryId: number | null): Observable<DocumentItem> {

@@ -1,9 +1,11 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Paperless.Application.Abstractions;
@@ -13,6 +15,8 @@ namespace Paperless.Infrastructure.Ocr;
 
 public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<TesseractOcrEngine> logger) : IOcrEngine
 {
+    private const int MinimumRecognizedCharacters = 32;
+
     public async Task<OcrExtraction> ExtractAsync(byte[] original, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -21,11 +25,25 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         try
         {
             var format = DetectFormat(original);
+            if (format is "docx" or "odt")
+                return await ExtractOpenXmlTextAsync(original, format, timeout.Token);
+            if (format == "txt")
+                return ExtractPlainText(original);
             if (format != "pdf") ValidateImage(original, format);
             Directory.CreateDirectory(directory);
             var input = Path.Combine(directory, $"original.{format}");
             await File.WriteAllBytesAsync(input, original, timeout.Token);
             var pages = format == "pdf" ? await GetPageCountAsync(input, timeout.Token) : 1;
+            if (format == "pdf")
+            {
+                var nativeOutput = Path.Combine(directory, "native-text.txt");
+                await RequireSuccessAsync(options.Value.PdfToTextPath,
+                    ["-layout", "-enc", "UTF-8", input, nativeOutput], timeout.Token);
+                var nativeText = new StringBuilder();
+                await AppendTextAsync(nativeOutput, nativeText, timeout.Token);
+                if (ContainsRecognizedText(nativeText))
+                    return new OcrExtraction(nativeText.ToString().Trim(), pages, options.Value.Languages);
+            }
             var text = new StringBuilder();
             for (var page = 1; page <= pages; page++)
             {
@@ -41,9 +59,29 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
                 var output = Path.Combine(directory, "recognized");
                 await RequireSuccessAsync(options.Value.TesseractPath,
                     [image, output, "-l", options.Value.Languages, "--oem", "1", "--psm", "3", "txt"], timeout.Token);
+                var recognizedText = output + ".txt";
+                var recognizedCharacters = await CountRecognizedCharactersAsync(
+                    recognizedText, MinimumRecognizedCharacters, timeout.Token);
+                if (recognizedCharacters < MinimumRecognizedCharacters)
+                {
+                    // Sparse-text segmentation can recover rotated certificates missed by the regular page pass.
+                    var sparseOutput = output + "-sparse";
+                    await RequireSuccessAsync(options.Value.TesseractPath,
+                        [image, sparseOutput, "-l", options.Value.Languages, "--oem", "1", "--psm", "12", "txt"], timeout.Token);
+                    var sparseText = sparseOutput + ".txt";
+                    if (await CountRecognizedCharactersAsync(sparseText, recognizedCharacters + 1, timeout.Token) > recognizedCharacters)
+                    {
+                        File.Delete(recognizedText);
+                        recognizedText = sparseText;
+                    }
+                    else
+                    {
+                        File.Delete(sparseText);
+                    }
+                }
                 if (page > 1) text.Append("\n\n");
-                await AppendTextAsync(output + ".txt", text, timeout.Token);
-                File.Delete(output + ".txt");
+                await AppendTextAsync(recognizedText, text, timeout.Token);
+                File.Delete(recognizedText);
                 if (format == "pdf") File.Delete(image);
             }
             return new OcrExtraction(text.ToString().Replace("\0", string.Empty).Trim(), pages, options.Value.Languages);
@@ -59,6 +97,10 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         catch (DecoderFallbackException exception)
         {
             throw new OcrException("InvalidDocument", "The OCR tool produced an unreadable text result.", false, exception);
+        }
+        catch (XmlException exception)
+        {
+            throw new OcrException("InvalidDocument", "The document text could not be read because its structure is invalid.", false, exception);
         }
         finally
         {
@@ -80,6 +122,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
             throw new InvalidOperationException("Configured OCR languages are not installed. Install their Tesseract language data or change Ocr:Languages.");
         await RequireSuccessAsync(options.Value.PdfInfoPath, ["-v"], timeout.Token);
         await RequireSuccessAsync(options.Value.PdfToPpmPath, ["-v"], timeout.Token);
+        await RequireSuccessAsync(options.Value.PdfToTextPath, ["-v"], timeout.Token);
         logger.LogInformation("OCR tools are available; languages {Languages}, page limit {MaxPages}, timeout {TimeoutSeconds}s.",
             options.Value.Languages, options.Value.MaxPages, options.Value.TimeoutSeconds);
     }
@@ -118,14 +161,157 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
     private static OcrException TextLimitExceeded() =>
         new("OcrTextLimitExceeded", "The recognized text exceeds the configured result limit.", false);
 
+    private static async Task<int> CountRecognizedCharactersAsync(string path, int stopAt, CancellationToken cancellationToken)
+    {
+        await using var stream = File.OpenRead(path);
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
+        var buffer = new char[4096];
+        var recognized = 0;
+        int count;
+        while ((count = await reader.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            for (var index = 0; index < count; index++)
+            {
+                if (char.IsLetterOrDigit(buffer[index]) && ++recognized >= stopAt) return recognized;
+            }
+        }
+        return recognized;
+    }
+
     private static string DetectFormat(byte[] bytes)
     {
         var data = bytes.AsSpan();
         if (data.StartsWith("%PDF-"u8)) return "pdf";
         if (data.StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) return "png";
         if (data.StartsWith(new byte[] { 255, 216, 255 })) return "jpg";
-        throw new OcrException("UnsupportedDocumentFormat", "OCR supports PDF, PNG and JPEG originals. The uploaded original remains available for download.", false);
+        if (data.StartsWith(new byte[] { 0x50, 0x4b, 0x03, 0x04 }))
+        {
+            try
+            {
+                using var archive = new ZipArchive(new MemoryStream(bytes, writable: false), ZipArchiveMode.Read);
+                if (archive.GetEntry("word/document.xml") is not null) return "docx";
+                if (archive.GetEntry("content.xml") is not null &&
+                    archive.GetEntry("mimetype") is { Length: <= 256 } mimeType)
+                {
+                    using var reader = new StreamReader(mimeType.Open(), Encoding.ASCII);
+                    var mime = new char[256];
+                    var count = reader.ReadBlock(mime, 0, mime.Length);
+                    if (new string(mime, 0, count) == "application/vnd.oasis.opendocument.text") return "odt";
+                }
+            }
+            catch (InvalidDataException exception)
+            {
+                throw new OcrException("InvalidDocument", "The document package is damaged and cannot be read.", false, exception);
+            }
+        }
+        if (IsPlainText(bytes)) return "txt";
+        throw new OcrException("UnsupportedDocumentFormat", "Text extraction supports PDF, DOCX, ODT, text, PNG and JPEG originals. The uploaded original remains available for download.", false);
     }
+
+    private async Task<OcrExtraction> ExtractOpenXmlTextAsync(byte[] original, string format, CancellationToken cancellationToken)
+    {
+        using var stream = new MemoryStream(original, writable: false);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        var entries = format == "docx"
+            ? archive.Entries.Where(entry =>
+                entry.FullName == "word/document.xml" ||
+                Regex.IsMatch(entry.FullName, @"^word/(header|footer|footnotes|endnotes)\d*\.xml$", RegexOptions.CultureInvariant))
+                .OrderBy(entry => entry.FullName == "word/document.xml" ? 0 : 1)
+            : archive.Entries.Where(entry => entry.FullName == "content.xml");
+        var selectedEntries = entries.ToArray();
+        if (selectedEntries.Length == 0)
+            throw new OcrException("InvalidDocument", "The document package contains no readable text content.", false);
+
+        var maxXmlBytes = (long)options.Value.MaxTextCharacters * 16;
+        if (selectedEntries.Sum(entry => entry.Length) > maxXmlBytes)
+            throw TextLimitExceeded();
+
+        var text = new StringBuilder();
+        foreach (var entry in selectedEntries)
+        {
+            await using var entryStream = entry.Open();
+            using var reader = XmlReader.Create(entryStream, new XmlReaderSettings
+            {
+                Async = true,
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = maxXmlBytes
+            });
+            while (await reader.ReadAsync())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (format == "docx" && reader.NodeType == XmlNodeType.Element)
+                {
+                    if (reader.LocalName == "t")
+                        AppendWithinLimit(text, await reader.ReadElementContentAsStringAsync());
+                    else if (reader.LocalName == "tab")
+                        AppendWithinLimit(text, "\t");
+                    else if (reader.LocalName == "br")
+                        AppendWithinLimit(text, "\n");
+                }
+                else if (format == "odt" && reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA)
+                {
+                    AppendWithinLimit(text, reader.Value);
+                }
+
+                if (reader.NodeType == XmlNodeType.EndElement &&
+                    (reader.LocalName is "p" or "h" or "tr"))
+                    AppendWithinLimit(text, "\n");
+                else if (format == "odt" && reader.NodeType == XmlNodeType.Element && reader.LocalName == "line-break")
+                    AppendWithinLimit(text, "\n");
+                else if (format == "odt" && reader.NodeType == XmlNodeType.Element && reader.LocalName == "tab")
+                    AppendWithinLimit(text, "\t");
+            }
+            AppendWithinLimit(text, "\n");
+        }
+
+        return new OcrExtraction(text.ToString().Trim(), 1, "native");
+    }
+
+    private OcrExtraction ExtractPlainText(byte[] bytes)
+    {
+        string text;
+        try
+        {
+            text = bytes.AsSpan().StartsWith(new byte[] { 0xff, 0xfe })
+                ? new UnicodeEncoding(false, true, true).GetString(bytes, 2, bytes.Length - 2)
+                : bytes.AsSpan().StartsWith(new byte[] { 0xfe, 0xff })
+                    ? new UnicodeEncoding(true, true, true).GetString(bytes, 2, bytes.Length - 2)
+                    : new UTF8Encoding(false, true).GetString(bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }) ? bytes[3..] : bytes);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw new OcrException("InvalidDocument", "The text document contains invalid character encoding.", false, exception);
+        }
+        if (text.Length > options.Value.MaxTextCharacters) throw TextLimitExceeded();
+        return new OcrExtraction(text.Trim(), 1, "native");
+    }
+
+    private static bool IsPlainText(byte[] bytes)
+    {
+        if (bytes.Length == 0) return false;
+        if (bytes.AsSpan().StartsWith(new byte[] { 0xff, 0xfe }) ||
+            bytes.AsSpan().StartsWith(new byte[] { 0xfe, 0xff })) return true;
+        if (bytes.AsSpan().Contains((byte)0)) return false;
+        try
+        {
+            var text = new UTF8Encoding(false, true).GetString(bytes);
+            return text.All(character => !char.IsControl(character) || character is '\r' or '\n' or '\t' or '\f');
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    private void AppendWithinLimit(StringBuilder target, string value)
+    {
+        if (target.Length + value.Length > options.Value.MaxTextCharacters) throw TextLimitExceeded();
+        target.Append(value);
+    }
+
+    private static bool ContainsRecognizedText(StringBuilder text) =>
+        text.ToString().Any(char.IsLetterOrDigit);
 
     private void ValidateImage(byte[] bytes, string format)
     {

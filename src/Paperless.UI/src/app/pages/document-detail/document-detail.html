@@ -44,6 +44,28 @@
         />
       } @else {
         <app-document-view [document]="doc" />
+
+        <section class="mt-4 border-top pt-4" aria-labelledby="recognized-text-heading">
+          <h3 id="recognized-text-heading" class="h5 fw-semibold mb-3">Recognized Text</h3>
+          @if (isTextLoading()) {
+            <p class="text-muted mb-0" role="status">Loading recognized text...</p>
+          } @else if (recognizedText(); as result) {
+            @if (result.hasText) {
+              <pre class="recognized-text-content bg-light rounded p-3 mb-0">{{ result.text }}</pre>
+            } @else {
+              <p class="text-muted mb-0">OCR completed, but no text was detected.</p>
+            }
+          } @else if (textErrorMessage()) {
+            <div
+              class="alert mb-0"
+              [class.alert-info]="isTextPending()"
+              [class.alert-danger]="!isTextPending()"
+              role="alert"
+            >
+              {{ textErrorMessage() }}
+            </div>
+          }
+        </section>
       }
     </div>
   </div>

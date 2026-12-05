@@ -6,11 +6,12 @@
     <input
       type="search"
       class="form-control border-start-0"
-      placeholder="Search files or categories..."
-      aria-label="Search documents by file name or category"
+      placeholder="Search document contents..."
+      aria-label="Search documents by recognized text, title, or file name"
       aria-autocomplete="list"
       aria-controls="document-search-results"
       [attr.aria-expanded]="!!searchTerm().trim()"
+      maxlength="200"
       [value]="searchTerm()"
       (input)="onSearch($event)"
     />
@@ -20,22 +21,46 @@
     <div id="document-search-results" class="search-results list-group shadow" role="listbox">
       @if (errorMessage()) {
         <div class="list-group-item text-danger small" role="status">{{ errorMessage() }}</div>
-      } @else if (filteredDocuments().length) {
-        @for (document of filteredDocuments(); track document.id) {
-          <a
-            class="list-group-item list-group-item-action"
-            [routerLink]="['/documents', document.id]"
-            role="option"
-            (click)="clearSearch()"
-          >
-            <span class="d-block fw-semibold text-truncate">{{ document.fileName }}</span>
-            <span class="d-block small text-muted text-truncate">
-              {{ document.categoryName || 'Unassigned' }}
-            </span>
-          </a>
-        }
+      } @else if (isSearching()) {
+        <div class="list-group-item text-muted small" role="status">
+          Searching document contents...
+        </div>
       } @else {
-        <div class="list-group-item text-muted small" role="status">No matching documents.</div>
+        @if (isPartial()) {
+          <div class="list-group-item text-warning-emphasis small" role="status">
+            Search results may be incomplete while documents are being indexed.
+          </div>
+        }
+        @if (isRefreshing()) {
+          <div class="list-group-item text-muted small" role="status">
+            Checking again while the new document is processed...
+          </div>
+        }
+        @if (results().length) {
+          @for (hit of results(); track hit.document.id) {
+            <a
+              class="list-group-item list-group-item-action"
+              [routerLink]="['/documents', hit.document.id]"
+              role="option"
+              (click)="clearSearch()"
+            >
+              <span class="d-block fw-semibold text-truncate">{{ hit.document.fileName }}</span>
+              @if (hit.snippet) {
+                <span class="d-block small text-muted text-truncate">{{ hit.snippet }}</span>
+              } @else {
+                <span class="d-block small text-muted text-truncate">{{ hit.document.title }}</span>
+              }
+            </a>
+          }
+        } @else {
+          <div class="list-group-item text-muted small" role="status">
+            {{
+              isPartial() || isRefreshing()
+                ? 'No matches yet; documents may still be processing.'
+                : 'No documents match this search.'
+            }}
+          </div>
+        }
       }
     </div>
   }

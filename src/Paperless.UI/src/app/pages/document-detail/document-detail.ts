@@ -1,7 +1,13 @@
 import { Component, OnInit, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { forkJoin } from 'rxjs';
-import { DocumentService, DocumentItem, CategoryItem } from '../../services/document.service';
+import {
+  DocumentService,
+  DocumentItem,
+  CategoryItem,
+  DocumentTextResult,
+} from '../../services/document.service';
 import { DocumentView } from '../../components/document-view/document-view';
 import { DocumentEdit, DocumentEditValue } from '../../components/document-edit/document-edit';
 
@@ -16,12 +22,16 @@ export class DocumentDetail implements OnInit {
   documentId = signal<number>(0);
   document = signal<DocumentItem | null>(null);
   categories = signal<CategoryItem[]>([]);
+  recognizedText = signal<DocumentTextResult | null>(null);
 
   isLoading = signal<boolean>(true);
+  isTextLoading = signal<boolean>(true);
   isSaving = signal<boolean>(false);
   isEditing = signal<boolean>(false);
   statusMessage = signal<string>('');
   errorMessage = signal<string>('');
+  textErrorMessage = signal<string>('');
+  isTextPending = signal<boolean>(false);
 
   constructor(
     private route: ActivatedRoute,
@@ -45,6 +55,10 @@ export class DocumentDetail implements OnInit {
   fetchData(): void {
     this.isLoading.set(true);
     this.errorMessage.set('');
+    this.recognizedText.set(null);
+    this.isTextLoading.set(true);
+    this.textErrorMessage.set('');
+    this.isTextPending.set(false);
 
     forkJoin({
       categories: this.api.getCategories(),
@@ -54,12 +68,39 @@ export class DocumentDetail implements OnInit {
         this.categories.set(res.categories);
         this.document.set(res.document);
         this.isLoading.set(false);
+        this.fetchRecognizedText();
       },
       error: (err) => {
         this.errorMessage.set(
           `Could not load document #${this.documentId()}: ${err.message || 'Resource not found'}`,
         );
         this.isLoading.set(false);
+        this.isTextLoading.set(false);
+      },
+    });
+  }
+
+  private fetchRecognizedText(): void {
+    this.api.getDocumentText(this.documentId()).subscribe({
+      next: (result) => {
+        this.recognizedText.set(result);
+        this.isTextLoading.set(false);
+      },
+      error: (error: unknown) => {
+        this.isTextLoading.set(false);
+        if (error instanceof HttpErrorResponse && error.status === 409) {
+          this.isTextPending.set(true);
+          this.textErrorMessage.set(
+            'Recognized text is not available yet. If this document was just uploaded, refresh after OCR completes.',
+          );
+          return;
+        }
+
+        const message =
+          error instanceof HttpErrorResponse || error instanceof Error
+            ? error.message
+            : 'Unknown error';
+        this.textErrorMessage.set(`Could not load recognized text: ${message}`);
       },
     });
   }
