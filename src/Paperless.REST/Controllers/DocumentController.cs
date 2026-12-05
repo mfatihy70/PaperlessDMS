@@ -48,7 +48,7 @@ public class DocumentsController : ControllerBase
     /// All file types are accepted up to 25 MiB.
     /// A verification and OCR job is saved in the same database transaction. Processing runs asynchronously;
     /// GET /api/Documents/{id}/processing reports its status. A broker outage does not invalidate a saved upload.
-    /// OCR supports PDF, PNG and JPEG. Other file types remain downloadable but their processing fails with UnsupportedDocumentFormat.
+    /// Text extraction supports PDF, DOCX, ODT, plain text, PNG and JPEG. Scanned PDFs and images use OCR; other file types remain downloadable but their processing fails with UnsupportedDocumentFormat.
     /// </remarks>
     /// <param name="file">The original file to store.</param>
     /// <param name="categoryId">An existing positive category ID, or empty to leave the document unassigned.</param>
