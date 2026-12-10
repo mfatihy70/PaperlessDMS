@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Minio;
 using Paperless.Application.Abstractions;
+using Paperless.Application.Configuration;
 using Paperless.Domain.Entities;
 using Paperless.Infrastructure.Persistence;
 using Paperless.Infrastructure.Ocr;
@@ -25,19 +26,19 @@ public static class DependencyInjection
                 endpoint.AbsolutePath == "/" && endpoint.UserInfo.Length == 0 && endpoint.Host.Length > 0 &&
                 endpoint.Query.Length == 0 && endpoint.Fragment.Length == 0 && endpoint.Port > 0 && !options.Endpoint.Contains('/'),
                 "Minio:Endpoint must be host:port without a scheme or path.")
-            .Validate(options => !string.IsNullOrWhiteSpace(options.AccessKey) && options.AccessKey.Length >= 3 && options.SecretKey is { Length: >= 8 },
+            .Validate(options => !string.IsNullOrWhiteSpace(options.AccessKey) && options.AccessKey.Length >= MinioStorageOptions.MinAccessKeyCharacters && options.SecretKey is { Length: >= MinioStorageOptions.MinSecretKeyCharacters },
                 "Minio access credentials are required (secret: at least eight characters).")
             .Validate(options => options.BucketName is not null && System.Text.RegularExpressions.Regex.IsMatch(options.BucketName, "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$") &&
                 !options.BucketName.Contains(".."),
                 "Minio:BucketName must be a valid lowercase bucket name.")
-            .Validate(options => options.TimeoutSeconds is >= 1 and <= 120 && options.CleanupIntervalSeconds is >= 1 and <= 300 &&
-                options.UploadLeaseMinutes is >= 5 and <= 120, "Invalid file storage timeout, cleanup interval or upload lease.")
+            .Validate(options => options.TimeoutSeconds is >= 1 and <= MinioStorageOptions.MaxTimeoutSeconds && options.CleanupIntervalSeconds is >= 1 and <= MinioStorageOptions.MaxCleanupIntervalSeconds &&
+                options.UploadLeaseMinutes is >= MinioStorageOptions.MinUploadLeaseMinutes and <= MinioStorageOptions.MaxUploadLeaseMinutes, "Invalid file storage timeout, cleanup interval or upload lease.")
             .ValidateOnStart();
         services.AddSingleton<IMinioClient>(provider =>
         {
             var options = provider.GetRequiredService<IOptions<MinioStorageOptions>>().Value;
             return new MinioClient().WithEndpoint(options.Endpoint).WithCredentials(options.AccessKey, options.SecretKey)
-                .WithSSL(options.UseSsl).WithTimeout(options.TimeoutSeconds * 1000).Build();
+                .WithSSL(options.UseSsl).WithTimeout((int)TimeSpan.FromSeconds(options.TimeoutSeconds).TotalMilliseconds).Build();
         });
         services.AddSingleton<IFileStorage, MinioFileStorage>();
         services.AddSingleton<FileCleanupWorker>();
@@ -63,9 +64,9 @@ public static class DependencyInjection
             .Validate(o => !string.IsNullOrWhiteSpace(o.HostName) && !o.HostName.Contains('/') && o.Port is >= 1 and <= 65535 &&
                 !string.IsNullOrWhiteSpace(o.UserName) && o.Password is { Length: >= 8 } && !string.IsNullOrEmpty(o.VirtualHost),
                 "Processing requires a broker host, port, virtual host and credentials (password: at least eight characters).")
-            .Validate(o => o.BrokerTimeoutSeconds is >= 1 and <= 60 && o.PollIntervalSeconds is >= 1 and <= 60 &&
-                o.LeaseSeconds is >= 60 and <= 600 && o.MaxAttempts is >= 1 and <= 10 &&
-                o.RetryDelaySeconds is >= 1 and <= 300 && o.RedeliverySeconds is >= 30 and <= 3600,
+            .Validate(o => o.BrokerTimeoutSeconds is >= 1 and <= ProcessingOptions.MaxBrokerTimeoutSeconds && o.PollIntervalSeconds is >= 1 and <= ProcessingOptions.MaxPollIntervalSeconds &&
+                o.LeaseSeconds is >= ProcessingOptions.MinLeaseSeconds and <= ProcessingOptions.MaxLeaseSeconds && o.MaxAttempts is >= 1 and <= ProcessingOptions.MaxAllowedAttempts &&
+                o.RetryDelaySeconds is >= 1 and <= ProcessingOptions.MaxRetryDelaySeconds && o.RedeliverySeconds is >= ProcessingOptions.MinRedeliverySeconds and <= ProcessingOptions.MaxRedeliverySeconds,
                 "Invalid processing timeout, lease, retry or recovery settings.")
             .ValidateOnStart();
         return services;
@@ -93,8 +94,8 @@ public static class DependencyInjection
                 "Search:Endpoint must be an HTTP(S) service root without credentials, path or query.")
             .Validate(o => o.IndexName is not null && System.Text.RegularExpressions.Regex.IsMatch(o.IndexName, "^paperless-[a-z0-9][a-z0-9_-]{1,90}$"),
                 "Search:IndexName must be a lowercase paperless- index name.")
-            .Validate(o => o.TimeoutSeconds is >= 1 and <= 60 && o.LeaseSeconds is >= 30 and <= 600 &&
-                o.LeaseSeconds >= o.TimeoutSeconds * 4 + 10 && o.ReconcileIntervalSeconds is >= 2 and <= 300,
+            .Validate(o => o.TimeoutSeconds is >= 1 and <= SearchOptions.MaxTimeoutSeconds && o.LeaseSeconds is >= SearchOptions.MinLeaseSeconds and <= SearchOptions.MaxLeaseSeconds &&
+                o.LeaseSeconds >= o.TimeoutSeconds * SearchOptions.MaxRequestsPerWrite + SearchOptions.WriteSaveBufferSeconds && o.ReconcileIntervalSeconds is >= SearchOptions.MinReconcileIntervalSeconds and <= SearchOptions.MaxReconcileIntervalSeconds,
                 "Invalid search timeout, lease or recovery interval. Lease must cover index creation and writing.")
             .Validate(o => o.ApiKey is null || !o.ApiKey.Any(char.IsControl), "Search API key must not contain control characters.")
             .ValidateOnStart();
@@ -103,7 +104,7 @@ public static class DependencyInjection
             var settings = provider.GetRequiredService<IOptions<SearchOptions>>().Value;
             client.BaseAddress = new Uri(settings.Endpoint.TrimEnd('/') + "/");
             client.Timeout = Timeout.InfiniteTimeSpan;
-            client.MaxResponseContentBufferSize = 2_097_152;
+            client.MaxResponseContentBufferSize = SearchLimits.MaxResponseBytes;
             if (!string.IsNullOrEmpty(settings.ApiKey)) client.DefaultRequestHeaders.Authorization = new("ApiKey", settings.ApiKey);
         });
         services.AddScoped<ISearchRepository, SearchRepository>();
@@ -127,10 +128,10 @@ public static class DependencyInjection
             .Validate(o => o.Model is not null && System.Text.RegularExpressions.Regex.IsMatch(o.Model, "^gemini-[a-z0-9.-]{1,100}$") &&
                 o.Language is not null && System.Text.RegularExpressions.Regex.IsMatch(o.Language, "^[a-z]{2,3}(-[A-Za-z]{2,8})?$"),
                 "GenAI requires a Gemini model ID and a language code.")
-            .Validate(o => !o.Enabled || !string.IsNullOrWhiteSpace(o.ApiKey) && o.ApiKey.Length <= 256 && !o.ApiKey.Any(char.IsWhiteSpace) && !o.ApiKey.Any(char.IsControl),
+            .Validate(o => !o.Enabled || !string.IsNullOrWhiteSpace(o.ApiKey) && o.ApiKey.Length <= GenAiOptions.MaxApiKeyCharacters && !o.ApiKey.Any(char.IsWhiteSpace) && !o.ApiKey.Any(char.IsControl),
                 "Set a valid GenAi:ApiKey locally before enabling the GenAI worker.")
-            .Validate<IOptions<ProcessingOptions>>((o, processing) => o.TimeoutSeconds is >= 1 and <= 180 &&
-                o.MaxInputCharacters is >= 1 and <= 1_000_000 && processing.Value.LeaseSeconds >= o.TimeoutSeconds + 30,
+            .Validate<IOptions<ProcessingOptions>>((o, processing) => o.TimeoutSeconds is >= 1 and <= GenAiOptions.MaxTimeoutSeconds &&
+                o.MaxInputCharacters is >= 1 and <= ContentLimits.MaxOcrTextCharacters && processing.Value.LeaseSeconds >= o.TimeoutSeconds + MessagingLimits.ResultSaveBufferSeconds,
                 "GenAI input limit must be 1..1000000; timeout 1..180 seconds; processing lease must cover timeout plus 30 seconds.")
             .ValidateOnStart();
         services.AddHttpClient<ISummaryGenerator, GeminiSummaryGenerator>((provider, client) =>
@@ -151,12 +152,12 @@ public static class DependencyInjection
                 "Ocr:Languages must contain installed language codes such as deu+eng.")
             .Validate(o => new[] { o.TesseractPath, o.PdfInfoPath, o.PdfToPpmPath, o.PdfToTextPath }
                 .All(path => !string.IsNullOrWhiteSpace(path) && !path.Any(char.IsControl)), "OCR tool paths are required.")
-            .Validate(o => o.TimeoutSeconds is >= 1 and <= 300 && o.MaxPages is >= 1 and <= 100 &&
-                o.MaxTextCharacters is >= 1 and <= 1_000_000 && o.RenderDimension is >= 1000 and <= 6000 &&
-                o.MaxImagePixels is >= 1_000_000 and <= 50_000_000 && (long)o.RenderDimension * o.RenderDimension <= o.MaxImagePixels,
+            .Validate(o => o.TimeoutSeconds is >= 1 and <= OcrOptions.MaxTimeoutSeconds && o.MaxPages is >= 1 and <= OcrOptions.MaxAllowedPages &&
+                o.MaxTextCharacters is >= 1 and <= ContentLimits.MaxOcrTextCharacters && o.RenderDimension is >= OcrOptions.MinRenderDimension and <= OcrOptions.MaxRenderDimension &&
+                o.MaxImagePixels is >= OcrOptions.MinImagePixels and <= OcrOptions.MaxAllowedImagePixels && (long)o.RenderDimension * o.RenderDimension <= o.MaxImagePixels,
                 "Invalid OCR timeout, page, text or image limits.")
             .Validate<IOptions<ProcessingOptions>, IOptions<MinioStorageOptions>>((o, processing, storage) =>
-                processing.Value.LeaseSeconds >= storage.Value.TimeoutSeconds + o.TimeoutSeconds + 30,
+                processing.Value.LeaseSeconds >= storage.Value.TimeoutSeconds + o.TimeoutSeconds + MessagingLimits.ResultSaveBufferSeconds,
                 "Processing:LeaseSeconds must cover the MinIO timeout, OCR timeout and at least 30 seconds for saving results.")
             .ValidateOnStart();
         services.AddSingleton<TesseractOcrEngine>();

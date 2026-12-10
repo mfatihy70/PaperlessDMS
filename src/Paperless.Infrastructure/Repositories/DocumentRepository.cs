@@ -10,6 +10,7 @@ using Paperless.Infrastructure.Search;
 
 namespace Paperless.Infrastructure.Repositories;
 
+/// <summary>Speichert Dokumentänderungen und Folgeaufträge zusammen. So kann nach einem erfolgreichen Upload kein OCR- oder Bereinigungsauftrag verloren gehen.</summary>
 public class DocumentRepository : Repository<Document>, IDocumentRepository
 {
     private readonly IDbContextFactory<PaperlessDbContext> _contextFactory;
@@ -22,9 +23,10 @@ public class DocumentRepository : Repository<Document>, IDocumentRepository
         _storageOptions = storageOptions.Value;
     }
 
+    /// <summary>Reserviert einen neuen Dateischlüssel. Wird der Upload nie aktiviert, kann die Bereinigung die ungenutzte Datei nach Ablauf entfernen.</summary>
     public async Task<string> BeginFileUploadAsync(CancellationToken cancellationToken)
     {
-        var key = $"documents/{Guid.NewGuid():N}";
+        var key = $"{MinioFileStorage.ObjectKeyPrefix}{Guid.NewGuid():N}";
         await using var leaseContext = await _contextFactory.CreateDbContextAsync(cancellationToken);
         leaseContext.FileCleanupJobs.Add(new FileCleanupJob
         {
@@ -35,6 +37,7 @@ public class DocumentRepository : Repository<Document>, IDocumentRepository
         return key;
     }
 
+    /// <summary>Speichert Metadaten, OCR-/Suchauftrag und alte Dateibereinigung in einer Transaktion. Erst nach diesem Commit darf die bisherige Datei verschwinden.</summary>
     public async Task SaveFileChangesAsync(string? uploadedKey, string? retiredKey, CancellationToken cancellationToken)
     {
         var changedDocuments = _context.ChangeTracker.Entries<Document>()
@@ -69,6 +72,7 @@ public class DocumentRepository : Repository<Document>, IDocumentRepository
         await transaction.CommitAsync(cancellationToken);
     }
 
+    /// <summary>Lädt nur Metadaten und den Hinweis auf ein Original. Große alte Dateiinhalte werden für die Übersicht nicht mitgelesen.</summary>
     public async Task<IEnumerable<Document>> GetAllWithCategoriesAsync() =>
         await _context.Documents
             .AsNoTracking()

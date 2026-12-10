@@ -4,6 +4,7 @@ using Paperless.Application.Exceptions;
 
 namespace Paperless.Application.Services;
 
+/// <summary>Stellt gespeicherten OCR-Status, Text und erlaubte Wiederholungen bereit; Lesezugriffe starten keine neue OCR.</summary>
 public sealed class DocumentProcessingService(IProcessingRepository repository) : IDocumentProcessingService
 {
     public Task<ProcessingStatusDto?> GetAsync(int documentId, CancellationToken cancellationToken)

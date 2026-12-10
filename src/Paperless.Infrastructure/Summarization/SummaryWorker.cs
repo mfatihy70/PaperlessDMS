@@ -9,6 +9,7 @@ using RabbitMQ.Client.Events;
 
 namespace Paperless.Infrastructure.Summarization;
 
+/// <summary>Empfängt KI-Aufträge und prüft Version sowie Kennungen. Der gemeinsame Empfänger bestätigt erst nach der Ergebnisprüfung.</summary>
 public sealed class SummaryWorker(IServiceScopeFactory scopes, IOptions<ProcessingOptions> options, ILogger<SummaryWorker> logger)
     : RabbitConsumerWorker<SummarizeDocumentMessage>(scopes, options, logger)
 {
@@ -23,7 +24,7 @@ public sealed class SummaryWorker(IServiceScopeFactory scopes, IOptions<Processi
         try
         {
             var message = JsonSerializer.Deserialize<SummarizeDocumentMessage>(delivery.Body.Span, ProcessingScheduler.Json);
-            return message is { SchemaVersion: 1, DocumentId: > 0 } && message.MessageId != Guid.Empty && message.JobId != Guid.Empty &&
+            return message is { SchemaVersion: MessagingLimits.MessageSchemaVersion, DocumentId: > 0 } && message.MessageId != Guid.Empty && message.JobId != Guid.Empty &&
                 Guid.TryParse(delivery.BasicProperties.MessageId, out var id) && id == message.MessageId ? message : null;
         }
         catch (JsonException) { return null; }

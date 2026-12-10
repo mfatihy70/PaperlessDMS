@@ -7,12 +7,14 @@ using Paperless.Infrastructure.Processing;
 
 namespace Paperless.Infrastructure.Search;
 
+/// <summary>Plant Indexänderungen mit aufsteigender Nummer. Auch Löschungen behalten eine Nummer, damit alte Nachrichten keinen gelöschten Inhalt wiederherstellen.</summary>
 internal static class SearchIndexScheduler
 {
     internal static Task<int> LockAsync(PaperlessDbContext context, int documentId, CancellationToken cancellationToken) =>
-        context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({7_000_000_000_000_000_000L + documentId})", cancellationToken);
+        context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({SearchLimits.DocumentLockKeyBase + documentId})", cancellationToken);
 
-    // Caller owns a transaction. Serialize scheduling before reading the source and allocating its revision.
+    // Der Aufrufer besitzt die Transaktion. Erst sperren, dann die aktuelle Quelle lesen und deren neue Versionsnummer vergeben.
+    /// <summary>Liest den aktuellen OCR-Stand unter einer gemeinsamen Sperre und speichert Indexauftrag und Nachricht in derselben Transaktion.</summary>
     internal static async Task QueueAsync(PaperlessDbContext context, int documentId, CancellationToken cancellationToken)
     {
         await LockAsync(context, documentId, cancellationToken);
@@ -36,7 +38,7 @@ internal static class SearchIndexScheduler
                 "CompletedAt" = NULL, "NextAttemptAt" = NULL, "LeaseId" = NULL, "LeaseUntil" = NULL,
                 "LastErrorCode" = NULL, "LastError" = NULL;
             """, cancellationToken);
-        Enqueue(context, new IndexDocumentMessage(1, messageId, documentId, revision), now);
+        Enqueue(context, new IndexDocumentMessage(MessagingLimits.MessageSchemaVersion, messageId, documentId, revision), now);
         await context.SaveChangesAsync(cancellationToken);
     }
 
@@ -61,7 +63,7 @@ internal static class SearchIndexScheduler
         job.UpdatedAt = DateTime.UtcNow;
         job.CompletedAt = job.NextAttemptAt = job.LeaseUntil = null;
         job.LeaseId = null;
-        var message = new IndexDocumentMessage(1, job.MessageId, job.DocumentId, job.Revision);
+        var message = new IndexDocumentMessage(MessagingLimits.MessageSchemaVersion, job.MessageId, job.DocumentId, job.Revision);
         context.SearchOutbox.Add(new SearchOutboxMessage
         {
             Id = Guid.NewGuid(),

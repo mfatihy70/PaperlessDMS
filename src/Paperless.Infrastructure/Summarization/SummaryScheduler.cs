@@ -7,9 +7,11 @@ using Paperless.Infrastructure.Processing;
 
 namespace Paperless.Infrastructure.Summarization;
 
+/// <summary>Plant Zusammenfassungen nach erfolgreicher OCR. Der Auftrag gehört genau zu einer OCR-Version und wird mit der ersetzten Datei verworfen.</summary>
 internal static class SummaryScheduler
 {
-    // Caller owns the transaction and holds the document row lock.
+    // Der Aufrufer speichert bereits eine gemeinsame Änderung und hält die Dokumentzeile gesperrt.
+    /// <summary>Ersetzt einen bisherigen Auftrag und seine Ergebnisse innerhalb der bereits laufenden Dokumenttransaktion.</summary>
     internal static async Task QueueAsync(PaperlessDbContext context, int documentId, Guid sourceJobId, CancellationToken ct)
     {
         await context.SummaryJobs.Where(job => job.DocumentId == documentId).ExecuteDeleteAsync(ct);
@@ -42,7 +44,7 @@ internal static class SummaryScheduler
     }
 
     internal static SummarizeDocumentMessage Message(SummaryJob job) =>
-        new(1, job.CurrentMessageId, job.JobId, job.DocumentId);
+        new(MessagingLimits.MessageSchemaVersion, job.CurrentMessageId, job.JobId, job.DocumentId);
 
     internal static void Fail(PaperlessDbContext context, SummaryJob job, string code, string error)
     {

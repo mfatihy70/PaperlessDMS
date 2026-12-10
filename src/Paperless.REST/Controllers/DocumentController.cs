@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Mvc;
 using Paperless.Application.Abstractions;
+using Paperless.Application.Configuration;
 using Paperless.Application.DTOs;
 
 namespace Paperless.REST.Controllers;
@@ -58,7 +59,7 @@ public class DocumentsController : ControllerBase
     /// <response code="413">The entire multipart request exceeds the 27 MiB request limit.</response>
     [HttpPost]
     [Consumes("multipart/form-data")]
-    [RequestSizeLimit(28_311_552)]
+    [RequestSizeLimit(ContentLimits.MaxUploadRequestBytes)]
     [ProducesResponseType(typeof(DocumentResponseDto), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status413PayloadTooLarge)]
@@ -80,7 +81,7 @@ public class DocumentsController : ControllerBase
         var upload = new DocumentUpload(file.FileName, file.ContentType, file.Length, content);
         var created = await _service.CreateDocumentAsync(upload, categoryId, cancellationToken);
 
-        _logger.LogInformation("Document {Id} uploaded successfully.", created.Id);
+        _logger.LogDebug("HTTP-Antwort für erfolgreich gespeicherten Upload {DocumentId} wird erstellt.", created.Id);
         return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
     }
 
@@ -116,7 +117,7 @@ public class DocumentsController : ControllerBase
     /// <response code="404">No document exists with this ID.</response>
     [HttpPut("{id}")]
     [Consumes("multipart/form-data")]
-    [RequestSizeLimit(28_311_552)]
+    [RequestSizeLimit(ContentLimits.MaxUploadRequestBytes)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]

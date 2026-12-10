@@ -8,6 +8,7 @@ using RabbitMQ.Client.Events;
 
 namespace Paperless.Infrastructure.Processing;
 
+/// <summary>Empfängt OCR-Aufträge, prüft das Nachrichtenformat und übergibt die Verarbeitung an den Anwendungsfall.</summary>
 public sealed class PreparationWorker(IServiceScopeFactory scopes, IOptions<ProcessingOptions> options, ILogger<PreparationWorker> logger)
     : RabbitConsumerWorker<PrepareDocumentMessage>(scopes, options, logger)
 {
@@ -22,7 +23,7 @@ public sealed class PreparationWorker(IServiceScopeFactory scopes, IOptions<Proc
         try
         {
             var message = JsonSerializer.Deserialize<PrepareDocumentMessage>(delivery.Body.Span, ProcessingScheduler.Json);
-            return message is { SchemaVersion: 1, DocumentId: > 0, StorageKey.Length: 42 } &&
+            return message is { SchemaVersion: MessagingLimits.MessageSchemaVersion, DocumentId: > 0, StorageKey.Length: 42 } &&
                 message.JobId != Guid.Empty && message.MessageId != Guid.Empty &&
                 message.StorageKey.StartsWith("documents/", StringComparison.Ordinal) && Guid.TryParseExact(message.StorageKey[10..], "N", out _) &&
                 Guid.TryParse(delivery.BasicProperties.MessageId, out var id) && id == message.MessageId ? message : null;

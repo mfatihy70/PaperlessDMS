@@ -1,18 +1,21 @@
 using Paperless.Application.Abstractions;
+using Paperless.Application.Configuration;
 using Paperless.Application.DTOs;
 using Paperless.Application.Exceptions;
 
 namespace Paperless.Application.Services;
 
+/// <summary>Prüft Suchanfragen und begrenzt die Seitengröße. Treffer des Suchindex werden anschließend gegen aktuelle PostgreSQL-Daten geprüft.</summary>
 public sealed class DocumentSearchService(ISearchIndex index, ISearchRepository repository) : IDocumentSearchService
 {
+    /// <summary>Sucht im abgeleiteten Index und entfernt inzwischen gelöschte oder ersetzte Treffer vor der Antwort.</summary>
     public async Task<DocumentSearchDto> SearchAsync(string query, bool fuzzy, int page, int pageSize, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(query) || query.Length > 200 || query.Any(char.IsControl))
-            throw new ApplicationValidationException("q", "Enter a search phrase of 1 to 200 characters without control characters.");
-        if (pageSize is < 1 or > 100)
-            throw new ApplicationValidationException("pageSize", "Page size must be between 1 and 100.");
-        if (page < 1 || (long)page * pageSize > 10_000)
+        if (string.IsNullOrWhiteSpace(query) || query.Length > ContentLimits.MaxSearchQueryCharacters || query.Any(char.IsControl))
+            throw new ApplicationValidationException("q", $"Enter a search phrase of 1 to {ContentLimits.MaxSearchQueryCharacters} characters without control characters.");
+        if (pageSize is < 1 or > ContentLimits.MaxSearchPageSize)
+            throw new ApplicationValidationException("pageSize", $"Page size must be between 1 and {ContentLimits.MaxSearchPageSize}.");
+        if (page < 1 || (long)page * pageSize > ContentLimits.MaxSearchResultWindow)
             throw new ApplicationValidationException("page", "The page must be positive and stay within the first 10,000 indexed matches.");
         var request = new SearchQuery(query.Trim(), fuzzy, page, pageSize);
         var candidates = await index.SearchAsync(request, cancellationToken);

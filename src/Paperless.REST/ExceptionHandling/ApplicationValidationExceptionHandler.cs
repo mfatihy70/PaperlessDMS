@@ -16,7 +16,7 @@ public sealed class ApplicationValidationExceptionHandler(
         if (exception is not ApplicationValidationException validation)
             return false;
 
-        logger.LogWarning("Rejected request {Path}: {Reason}", httpContext.Request.Path, validation.Message);
+        logger.LogWarning("Anfrage {Path} wegen ungültiger Eingabe abgelehnt: {Reason}", httpContext.Request.Path, validation.Message);
         var modelState = new ModelStateDictionary();
         modelState.AddModelError(validation.Field, validation.Message);
         var problem = problemDetailsFactory.CreateValidationProblemDetails(

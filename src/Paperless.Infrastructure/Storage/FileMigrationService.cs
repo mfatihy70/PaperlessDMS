@@ -8,7 +8,7 @@ using Paperless.Infrastructure.Persistence;
 
 namespace Paperless.Infrastructure.Storage;
 
-/// <summary>Explicit, resumable operator commands for moving and verifying legacy originals.</summary>
+/// <summary>Führt ausdrückliche Wartungsbefehle für alte Datenbankdateien aus. Erst kopieren und prüfen, erst auf separaten Wunsch die alte Kopie entfernen.</summary>
 public sealed class FileMigrationService(
     PaperlessDbContext context,
     IDocumentRepository repository,
@@ -16,8 +16,15 @@ public sealed class FileMigrationService(
     FileCleanupWorker cleanup,
     ILogger<FileMigrationService> logger)
 {
+    /// <summary>50 IDs pro Lesevorgang halten die Arbeitsliste klein. Die großen Originaldateien werden weiterhin einzeln verarbeitet.</summary>
+    private const int DocumentBatchSize = 50;
+    /// <summary>100 Aufträge begrenzen den manuellen Bereinigungslauf, damit der Konsolenbefehl endet; weitere Aufträge bleiben für den Hintergrunddienst bestehen.</summary>
+    private const int MaxManualCleanupJobs = 100;
+
+    /// <summary>Verarbeitet Dateien in kleinen Paketen und fährt nach Einzelfehlern fort. Die alte Datenbankkopie bleibt bis zum gesonderten purge-Befehl bestehen.</summary>
     public async Task<int> RunAsync(string operation, CancellationToken cancellationToken)
     {
+        logger.LogInformation("Datei-Wartungsbefehl {Operation} gestartet.", operation);
         if (operation == "status")
         {
             await LogStatusAsync(cancellationToken);
@@ -25,7 +32,7 @@ public sealed class FileMigrationService(
         }
         if (operation == "cleanup")
         {
-            for (var count = 0; count < 100 && await cleanup.ProcessNextAsync(cancellationToken); count++) { }
+            for (var count = 0; count < MaxManualCleanupJobs && await cleanup.ProcessNextAsync(cancellationToken); count++) { }
             await LogStatusAsync(cancellationToken);
             return 0;
         }
@@ -43,7 +50,7 @@ public sealed class FileMigrationService(
                 : query.Where(document => document.StorageKey != null);
             if (operation == "purge")
                 query = query.Where(document => document.FileContent != null);
-            var ids = await query.OrderBy(document => document.Id).Select(document => document.Id).Take(50).ToListAsync(cancellationToken);
+            var ids = await query.OrderBy(document => document.Id).Select(document => document.Id).Take(DocumentBatchSize).ToListAsync(cancellationToken);
             if (ids.Count == 0)
                 break;
             foreach (var id in ids)
@@ -68,7 +75,7 @@ public sealed class FileMigrationService(
                         document.StorageKey = key;
                         document.FileSha256 = sha256;
                         document.FileSizeBytes = source.LongLength;
-                        // Keep the source bytes until the separate purge command verifies them again.
+                        // Die alte Kopie bleibt, bis der separate purge-Befehl beide Kopien nochmals geprüft hat.
                         await repository.SaveFileChangesAsync(key, null, cancellationToken);
                     }
                     else
@@ -86,14 +93,14 @@ public sealed class FileMigrationService(
                         }
                     }
                     processed++;
-                    logger.LogInformation("File command {Operation} completed for document {DocumentId}.", operation, id);
+                    logger.LogInformation("Datei-Wartung {Operation} für Dokument {DocumentId} abgeschlossen.", operation, id);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (Exception exception)
                 {
                     failures++;
-                    logger.LogError("File command {Operation} failed for document {DocumentId}: {FailureType}: {Reason}",
-                        operation, id, exception.GetType().Name, exception.Message);
+                    logger.LogError("Datei-Wartung {Operation} für Dokument {DocumentId} fehlgeschlagen: {FailureType}.",
+                        operation, id, exception.GetType().Name);
                 }
                 finally
                 {
@@ -105,9 +112,9 @@ public sealed class FileMigrationService(
             document => document.FileContent != null && document.FileContent.Length > 0, cancellationToken))
         {
             failures++;
-            logger.LogWarning("Database originals remain. Successfully migrate and verify them before repeating purge.");
+            logger.LogWarning("Alte Datenbank-Originale verbleiben. Vor erneutem Entfernen erst erfolgreich übertragen und prüfen.");
         }
-        logger.LogInformation("File command {Operation}: {Processed} succeeded, {Failures} failed.", operation, processed, failures);
+        logger.LogInformation("Datei-Wartung {Operation}: {Processed} erfolgreich, {Failures} fehlgeschlagen.", operation, processed, failures);
         await LogStatusAsync(cancellationToken);
         return failures == 0 ? 0 : 1;
     }
@@ -119,7 +126,7 @@ public sealed class FileMigrationService(
         var stored = await context.Documents.CountAsync(document => document.StorageKey != null, cancellationToken);
         var copies = await context.Documents.CountAsync(document => document.StorageKey != null && document.FileContent != null, cancellationToken);
         var pending = await context.FileCleanupJobs.CountAsync(cancellationToken);
-        logger.LogInformation("Files: {Legacy} legacy originals, {Stored} object-storage references, {Copies} retained database copies, {Pending} cleanup jobs.",
+        logger.LogInformation("Dateibestand: {Legacy} alte Originale, {Stored} MinIO-Referenzen, {Copies} behaltene Datenbankkopien, {Pending} Bereinigungsaufträge.",
             legacy, stored, copies, pending);
     }
 }

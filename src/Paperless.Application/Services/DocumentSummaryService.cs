@@ -4,6 +4,7 @@ using Paperless.Application.Exceptions;
 
 namespace Paperless.Application.Services;
 
+/// <summary>Liest gespeicherte Zusammenfassungen und deren Status. Ein erneuter Versuch verwendet vorhandenen OCR-Text und lädt kein Original erneut.</summary>
 public sealed class DocumentSummaryService(ISummaryRepository repository) : IDocumentSummaryService
 {
     public Task<SummaryStatusDto?> GetAsync(int documentId, CancellationToken cancellationToken)

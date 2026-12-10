@@ -10,9 +10,11 @@ using Paperless.Infrastructure.Processing;
 
 namespace Paperless.Infrastructure.Search;
 
+/// <summary>Prüft Suchtreffer gegen PostgreSQL und verwaltet Indexaufträge. Der Suchindex darf veraltet sein, aber keine ersetzten Originale als aktuell ausgeben.</summary>
 public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> factory, IOptions<SearchOptions> options,
     IOptions<ProcessingOptions> processing, ILogger<SearchRepository> logger) : ISearchRepository
 {
+    /// <summary>Entfernt überholte Treffer. Während der Synchronisierung wird die Gesamtzahl als unbekannt statt irreführend genau zurückgegeben.</summary>
     public async Task<DocumentSearchDto> ResolveAsync(SearchQuery query, SearchCandidates candidates, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
@@ -38,6 +40,7 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
         var pending = await context.SearchIndexJobs.AnyAsync(job => job.State != SearchIndexState.Indexed && job.State != SearchIndexState.Removed,
             cancellationToken);
         var partial = pending || hits.Count != candidates.Items.Count;
+        logger.LogDebug("Suchtreffer geprüft: {CandidateCount} Kandidaten, {CurrentCount} aktuelle Treffer, unvollständig: {IsPartial}.", candidates.Items.Count, hits.Count, partial);
         return new DocumentSearchDto
         {
             Query = query.Query,
@@ -91,30 +94,33 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
             await SearchIndexScheduler.QueueAsync(context, id, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
+        logger.LogInformation("Suchindex-Aktualisierung für Dokument {DocumentId} erneut vorgemerkt.", id);
         return await GetAsync(id, cancellationToken);
     }
 
+    /// <summary>Plant den Suchindex aus PostgreSQL neu, einschließlich aufbewahrter Löschungen. Originaldateien und OCR werden dabei nicht verändert.</summary>
     public async Task<SearchReindexDto> ReindexAsync(string? indexIdentity, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
-        await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({8_000_000_000_000_000_000L})", cancellationToken);
-        var catalog = await context.SearchIndexCatalog.SingleOrDefaultAsync(catalog => catalog.Id == 1, cancellationToken);
+        await context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({SearchLimits.ReindexLockKey})", cancellationToken);
+        var catalog = await context.SearchIndexCatalog.SingleOrDefaultAsync(catalog => catalog.Id == SearchLimits.CatalogRowId, cancellationToken);
         if (indexIdentity is not null && catalog?.Identity == indexIdentity) return new SearchReindexDto { RequestedAt = DateTime.UtcNow };
         var ids = await context.Documents.Select(document => document.Id).Union(context.SearchIndexJobs.Select(job => job.DocumentId))
             .Order().ToListAsync(cancellationToken);
         foreach (var id in ids) await SearchIndexScheduler.QueueAsync(context, id, cancellationToken);
         if (indexIdentity is not null)
         {
-            if (catalog is null) context.SearchIndexCatalog.Add(new SearchIndexCatalog { Id = 1, Identity = indexIdentity, UpdatedAt = DateTime.UtcNow });
+            if (catalog is null) context.SearchIndexCatalog.Add(new SearchIndexCatalog { Id = SearchLimits.CatalogRowId, Identity = indexIdentity, UpdatedAt = DateTime.UtcNow });
             else { catalog.Identity = indexIdentity; catalog.UpdatedAt = DateTime.UtcNow; }
             await context.SaveChangesAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        logger.LogInformation("Scheduled {Count} search-index entries from PostgreSQL.", ids.Count);
+        logger.LogInformation("{Count} Suchindex-Aufträge aus PostgreSQL vorgemerkt.", ids.Count);
         return new SearchReindexDto { ScheduledCount = ids.Count, RequestedAt = DateTime.UtcNow };
     }
 
+    /// <summary>Reserviert genau eine aktuelle Indexversion; neuere Versionen oder aktive Bearbeitung verhindern eine doppelte Übernahme.</summary>
     public async Task<IndexClaimResult> ClaimAsync(IndexDocumentMessage message, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
@@ -128,6 +134,7 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
             SearchIndexScheduler.Fail(context, job, "AttemptLimitReached", "The indexing attempt limit was reached after interrupted attempts.");
             await context.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            logger.LogError("Indexauftrag für Dokument {DocumentId}, Version {Revision} nach {Attempts} unterbrochenen Versuchen beendet.", job.DocumentId, job.Revision, job.Attempts);
             return new(false, null);
         }
         IndexDocument snapshot = new(message.DocumentId, message.Revision, true);
@@ -144,6 +151,7 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
                 SearchIndexScheduler.Fail(context, job, "IndexSourceChanged", "The recognized source is no longer current. Reschedule indexing from PostgreSQL.");
                 await context.SaveChangesAsync(cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
+                logger.LogWarning("Indexauftrag für Dokument {DocumentId}, Version {Revision} beendet: OCR-Quelle ist nicht mehr aktuell.", job.DocumentId, job.Revision);
                 return new(false, null);
             }
             snapshot = new(message.DocumentId, message.Revision, false, source.JobId, source.Title, source.FileName, source.Text);
@@ -156,6 +164,7 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
         job.LeaseUntil = now.AddSeconds(options.Value.LeaseSeconds);
         await context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        logger.LogInformation("Indexauftrag für Dokument {DocumentId}, Version {Revision} übernommen; Versuch {Attempt}, Aktion {Action}.", job.DocumentId, job.Revision, job.Attempts, job.Action);
         return new(false, new IndexClaim(message, job.LeaseId.Value, snapshot));
     }
 
@@ -163,7 +172,7 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
         var ids = await context.SearchIndexJobs.Where(job => job.State == SearchIndexState.Failed && job.LastErrorCode == "SearchUnavailable")
-            .OrderBy(job => job.DocumentId).Select(job => job.DocumentId).Take(100).ToListAsync(cancellationToken);
+            .OrderBy(job => job.DocumentId).Select(job => job.DocumentId).Take(SearchLimits.MaxRecoveryBatchSize).ToListAsync(cancellationToken);
         foreach (var id in ids)
         {
             await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
@@ -173,15 +182,20 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
                 await SearchIndexScheduler.QueueAsync(context, id, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
-        if (ids.Count > 0) logger.LogInformation("Reconsidered {Count} unavailable index entries after search-service recovery.", ids.Count);
+        if (ids.Count > 0) logger.LogInformation("{Count} fehlgeschlagene Indexaufträge nach Wiederkehr des Suchdienstes erneut geprüft.", ids.Count);
     }
 
+    /// <summary>Bestätigt nur die eigene noch aktuelle Version. Fehler werden begrenzt erneut versucht oder als endgültig fehlgeschlagen gespeichert.</summary>
     public async Task FinishAsync(IndexClaim claim, string? errorCode, string? error, bool retryable, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
         var job = await LockJobAsync(context, claim.Message.DocumentId, cancellationToken);
-        if (!Matches(job, claim.Message) || job!.State != SearchIndexState.Indexing || job.LeaseId != claim.LeaseId) return;
+        if (!Matches(job, claim.Message) || job!.State != SearchIndexState.Indexing || job.LeaseId != claim.LeaseId)
+        {
+            logger.LogDebug("Verspätetes Indexergebnis für Dokument {DocumentId}, Version {Revision} verworfen.", claim.Message.DocumentId, claim.Message.Revision);
+            return;
+        }
         job.UpdatedAt = DateTime.UtcNow;
         job.LeaseId = null;
         job.LeaseUntil = null;
@@ -198,13 +212,14 @@ public sealed class SearchRepository(IDbContextFactory<PaperlessDbContext> facto
             job.LastError = error;
             job.NextAttemptAt = job.UpdatedAt.AddSeconds(processing.Value.RetryDelaySeconds * job.Attempts);
             job.MessageId = Guid.NewGuid();
-            SearchIndexScheduler.Enqueue(context, new IndexDocumentMessage(1, job.MessageId, job.DocumentId, job.Revision), job.NextAttemptAt.Value);
+            SearchIndexScheduler.Enqueue(context, new IndexDocumentMessage(MessagingLimits.MessageSchemaVersion, job.MessageId, job.DocumentId, job.Revision), job.NextAttemptAt.Value);
         }
         else SearchIndexScheduler.Fail(context, job, errorCode, error!);
         await context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        logger.LogInformation("Index synchronization for document {DocumentId}, revision {Revision}: {State}, error {ErrorCode}.",
-            job.DocumentId, job.Revision, job.State, job.LastErrorCode);
+        var level = job.State == SearchIndexState.Failed ? LogLevel.Error : job.State == SearchIndexState.RetryScheduled ? LogLevel.Warning : LogLevel.Information;
+        logger.Log(level, "Indexauftrag für Dokument {DocumentId}, Version {Revision} gespeichert: {State}, Fehlercode {ErrorCode}, nächster Versuch {NextAttemptAt}.",
+            job.DocumentId, job.Revision, job.State, job.LastErrorCode, job.NextAttemptAt);
     }
 
     private static bool Matches(SearchIndexJob? job, IndexDocumentMessage message) =>

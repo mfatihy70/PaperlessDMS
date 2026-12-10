@@ -6,6 +6,7 @@ using Paperless.Infrastructure;
 using Paperless.Infrastructure.Persistence;
 using Paperless.Infrastructure.Storage;
 using Paperless.REST.ExceptionHandling;
+using Paperless.REST.Logging;
 
 var fileCommand = args.Length > 0 && args[0] == "files";
 if (fileCommand && (args.Length != 2 || args[1] is not ("status" or "migrate" or "verify" or "purge" or "cleanup")))
@@ -59,6 +60,9 @@ builder.Services.AddScoped<ITagService, TagService>();
 
 var app = builder.Build();
 
+// Der äußere Logger sieht auch Fehlerantworten der nachfolgenden Fehlerbehandlung.
+app.UseMiddleware<RequestLoggingMiddleware>();
+
 app.UseExceptionHandler(new ExceptionHandlerOptions
 {
     StatusCodeSelector = exception => exception is BadHttpRequestException requestException
@@ -81,7 +85,7 @@ app.UseSwaggerUI(c =>
 // IMPORTANT: DO NOT call app.UseHttpsRedirection() here!
 // Containers run plain HTTP on internal networks.
 
-// 6. Apply versioned migrations before accepting requests.
+// Vor der ersten Anfrage muss das Datenbankschema geprüft und auf dem aktuellen Migrationsstand sein.
 using (var scope = app.Services.CreateScope())
 {
     await scope.ServiceProvider.GetRequiredService<IDatabaseInitializer>().InitializeAsync();

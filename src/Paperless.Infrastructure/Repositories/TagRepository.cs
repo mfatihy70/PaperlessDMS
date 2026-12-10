@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Paperless.Application.Abstractions;
@@ -7,8 +9,11 @@ using Paperless.Infrastructure.Persistence;
 
 namespace Paperless.Infrastructure.Repositories;
 
-public sealed class TagRepository(IDbContextFactory<PaperlessDbContext> factory) : ITagRepository
+/// <summary>Speichert wiederverwendbare Tags und deren Dokumentzuordnungen. Die Datenbank verhindert doppelte normalisierte Namen auch bei gleichzeitigen Anfragen.</summary>
+public sealed class TagRepository(IDbContextFactory<PaperlessDbContext> factory, ILogger<TagRepository>? logger = null) : ITagRepository
 {
+    private readonly ILogger<TagRepository> _logger = logger ?? NullLogger<TagRepository>.Instance;
+
     public async Task<IReadOnlyList<Tag>> ListAsync(CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
@@ -24,6 +29,7 @@ public sealed class TagRepository(IDbContextFactory<PaperlessDbContext> factory)
         await using var context = await factory.CreateDbContextAsync(ct);
         context.Tags.Add(tag);
         await SaveAsync(context, ct);
+        _logger.LogInformation("Tag {TagId} angelegt.", tag.Id);
         return tag;
     }
     public async Task<bool> UpdateAsync(Tag tag, CancellationToken ct)
@@ -35,17 +41,20 @@ public sealed class TagRepository(IDbContextFactory<PaperlessDbContext> factory)
         existing.NormalizedName = tag.NormalizedName;
         existing.Description = tag.Description;
         await SaveAsync(context, ct);
+        _logger.LogInformation("Tag {TagId} aktualisiert; bestehende Zuordnungen bleiben erhalten.", tag.Id);
         return true;
     }
     public async Task<bool> DeleteAsync(int id, CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
-        return await context.Tags.Where(tag => tag.Id == id).ExecuteDeleteAsync(ct) > 0;
+        var deleted = await context.Tags.Where(tag => tag.Id == id).ExecuteDeleteAsync(ct) > 0;
+        _logger.LogInformation("Löschen von Tag {TagId} abgeschlossen; gefunden: {Found}. Dokumente bleiben erhalten.", id, deleted);
+        return deleted;
     }
     public async Task<IReadOnlyList<Tag>?> GetDocumentTagsAsync(int documentId, CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
-        // One statement distinguishes an empty collection from a missing document under concurrent deletion.
+        // Eine Abfrage unterscheidet auch bei gleichzeitiger Löschung zwischen fehlendem Dokument und leerer Tagliste.
         var row = await context.Documents.Where(doc => doc.Id == documentId).Select(doc => new
         {
             Tags = (from link in context.DocumentTags
@@ -56,13 +65,14 @@ public sealed class TagRepository(IDbContextFactory<PaperlessDbContext> factory)
         }).SingleOrDefaultAsync(ct);
         return row?.Tags;
     }
+    /// <summary>Sperrt zuerst das Dokument und danach die ausgewählten Tags. Die neue Zuordnung wird vollständig gespeichert oder vollständig verworfen.</summary>
     public async Task<IReadOnlyList<Tag>?> SetDocumentTagsAsync(int documentId, IReadOnlyList<int> tagIds, CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
         await using var transaction = await context.Database.BeginTransactionAsync(ct);
         await context.Database.ExecuteSqlInterpolatedAsync($"SELECT \"Id\" FROM public.\"Documents\" WHERE \"Id\" = {documentId} FOR UPDATE", ct);
         if (!await context.Documents.AnyAsync(doc => doc.Id == documentId, ct)) return null;
-        // Lock target tags before mutating links; deletion of a selected tag must wait for this transaction.
+        // Erst die Ziel-Tags sperren, dann die Zuordnung ändern. Ein gleichzeitiges Löschen der Tags muss bis zum Commit warten.
         var tags = new List<Tag>();
         foreach (var id in tagIds.Order())
         {
@@ -74,6 +84,7 @@ public sealed class TagRepository(IDbContextFactory<PaperlessDbContext> factory)
         context.DocumentTags.AddRange(tagIds.Select(id => new DocumentTag { DocumentId = documentId, TagId = id }));
         await context.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        _logger.LogInformation("Tags für Dokument {DocumentId} ersetzt; {TagCount} Zuordnungen.", documentId, tagIds.Count);
         return tags.OrderBy(tag => tag.Name).ThenBy(tag => tag.Id).ToList();
     }
     private static async Task SaveAsync(PaperlessDbContext context, CancellationToken ct)

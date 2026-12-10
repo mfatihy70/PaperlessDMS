@@ -6,14 +6,20 @@ using Minio.Exceptions;
 using Paperless.Application.Abstractions;
 using Paperless.Application.Exceptions;
 using Paperless.Application.Services;
+using Paperless.Application.Configuration;
 
 namespace Paperless.Infrastructure.Storage;
 
+/// <summary>Speichert Originale unter zufälligen technischen Schlüsseln. Zugriffe haben Zeit- und Größengrenzen; Dateiinhalte werden nicht protokolliert.</summary>
 public sealed class MinioFileStorage(
     IMinioClient client,
     IOptions<MinioStorageOptions> options,
     ILogger<MinioFileStorage> logger) : IFileStorage
 {
+    /// <summary>Fester Namensraum für Originale; anschließend folgt ausschließlich eine zufällige GUID, nie der fremde Dateiname.</summary>
+    internal const string ObjectKeyPrefix = "documents/";
+    /// <summary>Eine GUID im Format N enthält genau 32 Hexadezimalzeichen.</summary>
+    private const int GuidHexCharacters = 32;
     private readonly MinioStorageOptions _options = options.Value;
 
     public async Task WriteAsync(string objectKey, byte[] content, string contentType, CancellationToken cancellationToken)
@@ -32,7 +38,7 @@ public sealed class MinioFileStorage(
                 }
                 catch (MinioException)
                 {
-                    // Another API instance may have created the same bucket concurrently.
+                    // Ein anderer API-Prozess kann den Speicherbereich gleichzeitig angelegt haben.
                     if (!await client.BucketExistsAsync(bucket, token))
                         throw;
                 }
@@ -42,7 +48,7 @@ public sealed class MinioFileStorage(
             await client.PutObjectAsync(new PutObjectArgs().WithBucket(_options.BucketName).WithObject(objectKey)
                 .WithStreamData(stream).WithObjectSize(content.LongLength).WithContentType(contentType), token);
         }, cancellationToken);
-        logger.LogInformation("Stored original {ObjectKey} ({Size} bytes).", objectKey, content.LongLength);
+        logger.LogInformation("Original {ObjectKey} in MinIO gespeichert; {Size} Bytes.", objectKey, content.LongLength);
     }
 
     public async Task<byte[]> ReadAsync(string objectKey, CancellationToken cancellationToken)
@@ -54,7 +60,7 @@ public sealed class MinioFileStorage(
             await client.GetObjectAsync(new GetObjectArgs().WithBucket(_options.BucketName).WithObject(objectKey)
                 .WithCallbackStream(async (stream, callbackToken) =>
                 {
-                    var buffer = new byte[81920];
+                    var buffer = new byte[ContentLimits.StreamBufferBytes];
                     int count;
                     while ((count = await stream.ReadAsync(buffer, callbackToken)) > 0)
                     {
@@ -64,6 +70,7 @@ public sealed class MinioFileStorage(
                     }
                 }), token);
         }, cancellationToken);
+        logger.LogDebug("Original {ObjectKey} aus MinIO gelesen; {SizeBytes} Bytes.", objectKey, content.Length);
         return content.ToArray();
     }
 
@@ -76,7 +83,7 @@ public sealed class MinioFileStorage(
                 .WithBucket(_options.BucketName).WithObject(objectKey), token);
             await client.RemoveObjectAsync(new RemoveObjectArgs().WithBucket(_options.BucketName).WithObject(objectKey), token);
         }, cancellationToken);
-        logger.LogInformation("Removed retired original {ObjectKey}.", objectKey);
+        logger.LogInformation("Nicht mehr benötigtes Original {ObjectKey} aus MinIO entfernt.", objectKey);
     }
 
     private async Task ExecuteAsync(string operation, string key, Func<CancellationToken, Task> action,
@@ -92,12 +99,12 @@ public sealed class MinioFileStorage(
         {
             if (operation == "delete")
                 return;
-            logger.LogError("Original {ObjectKey} is missing from object storage.", key);
+            logger.LogError("Referenziertes Original {ObjectKey} fehlt in MinIO.", key);
             throw new FileStorageIntegrityException("The original referenced by this document is missing from file storage.", exception);
         }
         catch (BucketNotFoundException) when (operation == "delete")
         {
-            // An absent bucket cannot contain the retired original or incomplete upload parts.
+            // Ein fehlender Speicherbereich enthält weder das alte Original noch unvollständige Uploadreste.
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -105,15 +112,15 @@ public sealed class MinioFileStorage(
         }
         catch (Exception exception) when (exception is MinioException or HttpRequestException or IOException or OperationCanceledException)
         {
-            logger.LogError("File storage {Operation} failed for {ObjectKey} ({FailureType}).", operation, key, exception.GetType().Name);
+            logger.LogError("Dateispeicher-Zugriff {Operation} für {ObjectKey} fehlgeschlagen ({FailureType}).", operation, key, exception.GetType().Name);
             throw new FileStorageUnavailableException("File storage is currently unavailable. Please try again later.", exception);
         }
     }
 
     private static void ValidateKey(string key)
     {
-        if (!key.StartsWith("documents/", StringComparison.Ordinal) || key.Length != 42 ||
-            !Guid.TryParseExact(key[10..], "N", out _))
+        if (!key.StartsWith(ObjectKeyPrefix, StringComparison.Ordinal) || key.Length != ObjectKeyPrefix.Length + GuidHexCharacters ||
+            !Guid.TryParseExact(key[ObjectKeyPrefix.Length..], "N", out _))
             throw new FileStorageIntegrityException("The document has an invalid file storage reference.");
     }
 }

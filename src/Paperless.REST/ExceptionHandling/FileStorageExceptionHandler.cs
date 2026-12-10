@@ -18,7 +18,7 @@ public sealed class FileStorageExceptionHandler(
         };
         if (status == 0)
             return false;
-        logger.LogWarning("Request {Path} failed with {FailureType} ({Status}).", httpContext.Request.Path, exception.GetType().Name, status);
+        logger.LogWarning("Anfrage {Path} mit {FailureType} abgelehnt; HTTP-Status {Status}.", httpContext.Request.Path, exception.GetType().Name, status);
         httpContext.Response.StatusCode = status;
         await problemDetails.WriteAsync(new ProblemDetailsContext
         {

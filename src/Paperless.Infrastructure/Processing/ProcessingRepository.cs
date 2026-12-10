@@ -11,6 +11,7 @@ using Paperless.Infrastructure.Summarization;
 
 namespace Paperless.Infrastructure.Processing;
 
+/// <summary>Verwaltet den aktuellen OCR-Auftrag. Änderungen sperren zuerst das Dokument, damit Austausch, Löschung und verspätete Worker-Ergebnisse zusammenpassen.</summary>
 public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> factory, IOptions<ProcessingOptions> options, ILogger<ProcessingRepository> logger) : IProcessingRepository
 {
     public async Task<ProcessingStatusDto?> GetAsync(int documentId, CancellationToken cancellationToken)
@@ -55,6 +56,7 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
         };
     }
 
+    /// <summary>Plant nur fehlende oder fehlgeschlagene Arbeit erneut. Ein bereits fertiges oder laufendes Original wird nicht doppelt verarbeitet.</summary>
     public async Task<ProcessingStatusDto?> RetryAsync(int documentId, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
@@ -73,9 +75,11 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
             await ProcessingScheduler.ScheduleAsync(context, document, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
+        logger.LogInformation("OCR für Dokument {DocumentId} erneut vorgemerkt.", documentId);
         return await GetAsync(documentId, cancellationToken);
     }
 
+    /// <summary>Vergibt eine befristete Bearbeitungsfreigabe. Ein anderer Worker wartet; nach einem Absturz kann die Freigabe ablaufen.</summary>
     public async Task<PreparationClaimResult> ClaimAsync(PrepareDocumentMessage message, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
@@ -83,7 +87,10 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
         await LockDocumentAsync(context, message.DocumentId, cancellationToken);
         var job = await context.ProcessingJobs.SingleOrDefaultAsync(j => j.DocumentId == message.DocumentId, cancellationToken);
         if (!Matches(job, message) || job!.State is ProcessingState.OcrCompleted or ProcessingState.Failed)
+        {
+            logger.LogDebug("OCR-Nachricht {MessageId} für Dokument {DocumentId} ist erledigt oder überholt.", message.MessageId, message.DocumentId);
             return new(false, null);
+        }
         var now = DateTime.UtcNow;
         if (((job.State is ProcessingState.Processing or ProcessingState.RecognizingText) && job.LeaseUntil > now) || job.NextAttemptAt > now)
             return new(true, null);
@@ -92,6 +99,7 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
             ProcessingScheduler.Fail(context, job, "AttemptLimitReached", "The processing attempt limit was reached after interrupted worker attempts.");
             await context.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            logger.LogError("OCR-Auftrag für Dokument {DocumentId} nach {Attempts} unterbrochenen Versuchen endgültig beendet.", job.DocumentId, job.Attempts);
             return new(false, null);
         }
         job.State = ProcessingState.Processing;
@@ -103,6 +111,7 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
         job.LeaseUntil = now.AddSeconds(options.Value.LeaseSeconds);
         await context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        logger.LogInformation("OCR-Auftrag {JobId} für Dokument {DocumentId} übernommen; Versuch {Attempt}, Freigabe bis {LeaseUntil}.", job.JobId, job.DocumentId, job.Attempts, job.LeaseUntil);
         return new(false, new PreparationClaim(message, job.LeaseId.Value, job.FileSha256, job.FileSizeBytes));
     }
 
@@ -120,6 +129,7 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
         return true;
     }
 
+    /// <summary>Speichert nur ein Ergebnis mit noch passender Auftrags- und Freigabe-ID. OCR-Text, Suchauftrag und KI-Auftrag werden gemeinsam bestätigt.</summary>
     public async Task FinishAsync(PreparationClaim claim, OcrExtraction? extraction, string? errorCode, string? error, bool retryable, CancellationToken cancellationToken)
     {
         if (errorCode is null && extraction is null) throw new ArgumentException("Successful OCR requires an extraction result.", nameof(extraction));
@@ -127,7 +137,11 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
         await LockDocumentAsync(context, claim.Message.DocumentId, cancellationToken);
         var job = await context.ProcessingJobs.SingleOrDefaultAsync(j => j.DocumentId == claim.Message.DocumentId, cancellationToken);
-        if (!Matches(job, claim.Message) || job!.State is not (ProcessingState.Processing or ProcessingState.RecognizingText) || job.LeaseId != claim.LeaseId) return;
+        if (!Matches(job, claim.Message) || job!.State is not (ProcessingState.Processing or ProcessingState.RecognizingText) || job.LeaseId != claim.LeaseId)
+        {
+            logger.LogDebug("Verspätetes OCR-Ergebnis für Dokument {DocumentId}, Auftrag {JobId} verworfen.", claim.Message.DocumentId, claim.Message.JobId);
+            return;
+        }
         job.UpdatedAt = DateTime.UtcNow;
         job.LeaseId = null;
         job.LeaseUntil = null;
@@ -166,16 +180,15 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
             await SummaryScheduler.QueueAsync(context, job.DocumentId, job.JobId, cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        if (job.State == ProcessingState.OcrCompleted)
-            logger.LogInformation("OCR result saved for document {DocumentId}, job {JobId} ({PageCount} pages).", job.DocumentId, job.JobId, extraction!.PageCount);
-        else
-            logger.LogWarning("Document {DocumentId}, job {JobId}: {State}, error {ErrorCode}, attempt {Attempts}.",
-                job.DocumentId, job.JobId, job.State, job.LastErrorCode, job.Attempts);
+        var level = job.State == ProcessingState.Failed ? LogLevel.Error : job.State == ProcessingState.RetryScheduled ? LogLevel.Warning : LogLevel.Information;
+        logger.Log(level, "OCR-Auftrag {JobId} für Dokument {DocumentId} gespeichert: {State}, Versuch {Attempt}, Fehlercode {ErrorCode}, nächster Versuch {NextAttemptAt}.",
+            job.JobId, job.DocumentId, job.State, job.Attempts, job.LastErrorCode, job.NextAttemptAt);
     }
 
     private static bool Matches(DocumentProcessingJob? job, PrepareDocumentMessage message) =>
         job is not null && job.JobId == message.JobId && job.CurrentMessageId == message.MessageId && job.StorageKey == message.StorageKey;
 
+    /// <summary>Gibt ausschließlich den OCR-Text der aktuellen Originaldatei zurück; ein alter Text darf nach Dateiaustausch nicht sichtbar bleiben.</summary>
     public async Task<DocumentTextDto?> GetTextAsync(int documentId, CancellationToken cancellationToken)
     {
         await using var context = await factory.CreateDbContextAsync(cancellationToken);
@@ -204,7 +217,7 @@ public sealed class ProcessingRepository(IDbContextFactory<PaperlessDbContext> f
         };
     }
 
-    // Every job mutation takes the document row first. Upload/replace/delete already take that same row through EF.
+    // Immer zuerst dieselbe Dokumentzeile sperren: Upload, Dateiaustausch und Löschung können dadurch kein veraltetes Ergebnis aktivieren.
     private static Task<int> LockDocumentAsync(PaperlessDbContext context, int documentId, CancellationToken cancellationToken) =>
         context.Database.ExecuteSqlInterpolatedAsync($"SELECT \"Id\" FROM public.\"Documents\" WHERE \"Id\" = {documentId} FOR UPDATE", cancellationToken);
 }

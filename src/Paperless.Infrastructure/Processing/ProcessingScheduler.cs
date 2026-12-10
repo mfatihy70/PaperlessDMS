@@ -7,14 +7,16 @@ using Paperless.Infrastructure.Search;
 
 namespace Paperless.Infrastructure.Processing;
 
+/// <summary>Plant OCR samt Nachricht innerhalb der laufenden Dokumenttransaktion. Alte Texte und Zusammenfassungen werden beim Dateiaustausch ungültig.</summary>
 internal static class ProcessingScheduler
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    // Caller owns a transaction and has already locked/saved the document row.
+    // Der Aufrufer speichert die Dokumentänderung bereits gemeinsam und hält die zugehörige Sperre.
+    /// <summary>Erzeugt eine neue Bearbeitungs-ID. Dadurch können verspätete Ergebnisse der vorherigen Originaldatei nicht mehr gespeichert werden.</summary>
     internal static async Task ScheduleAsync(PaperlessDbContext context, Document document, CancellationToken cancellationToken)
     {
-        // Invalidate the former original's result in the same transaction as replacement/retry.
+        // Alte Ergebnisse werden gemeinsam mit dem Dateiaustausch bzw. erneuten OCR-Auftrag ungültig.
         await context.SummaryJobs.Where(job => job.DocumentId == document.Id).ExecuteDeleteAsync(cancellationToken);
         await context.DocumentTexts.Where(text => text.DocumentId == document.Id).ExecuteDeleteAsync(cancellationToken);
         var job = await context.ProcessingJobs.SingleOrDefaultAsync(j => j.DocumentId == document.Id, cancellationToken);
@@ -38,6 +40,7 @@ internal static class ProcessingScheduler
         await SearchIndexScheduler.QueueAsync(context, document.Id, cancellationToken);
     }
 
+    /// <summary>Speichert nur IDs und Dateireferenz in der Outbox; Dateiinhalt und OCR-Text werden nicht durch RabbitMQ transportiert.</summary>
     internal static void Enqueue(PaperlessDbContext context, DocumentProcessingJob job, DateTime availableAt)
     {
         job.CurrentMessageId = Guid.NewGuid();
@@ -54,8 +57,9 @@ internal static class ProcessingScheduler
     }
 
     internal static PrepareDocumentMessage Message(DocumentProcessingJob job) =>
-        new(1, job.CurrentMessageId, job.JobId, job.DocumentId, job.StorageKey);
+        new(MessagingLimits.MessageSchemaVersion, job.CurrentMessageId, job.JobId, job.DocumentId, job.StorageKey);
 
+    /// <summary>Beendet den Auftrag und merkt eine sichere Fehlernachricht für die Fehlerwarteschlange vor.</summary>
     internal static void Fail(PaperlessDbContext context, DocumentProcessingJob job, string code, string error)
     {
         job.State = ProcessingState.Failed;

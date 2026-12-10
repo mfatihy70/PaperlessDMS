@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Paperless.Application.Abstractions;
@@ -9,8 +11,11 @@ using Paperless.Infrastructure.Processing;
 
 namespace Paperless.Infrastructure.Summarization;
 
-public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> factory, IOptions<ProcessingOptions> processing) : ISummaryRepository
+/// <summary>Verwaltet Zusammenfassungen unabhängig von OCR und Suche. Verspätete Ergebnisse werden anhand der aktuellen Auftrags-ID verworfen.</summary>
+public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> factory, IOptions<ProcessingOptions> processing, ILogger<SummaryRepository>? logger = null) : ISummaryRepository
 {
+    private readonly ILogger<SummaryRepository> _logger = logger ?? NullLogger<SummaryRepository>.Instance;
+
     public async Task<SummaryStatusDto?> GetAsync(int documentId, CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
@@ -66,6 +71,7 @@ public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> fact
         throw new ApplicationConflictException("No summary is available for the current original. Read its summarization and OCR processing status.");
     }
 
+    /// <summary>Plant eine fehlgeschlagene Zusammenfassung mit dem bereits vorhandenen aktuellen OCR-Text erneut.</summary>
     public async Task<SummaryStatusDto?> RetryAsync(int documentId, CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
@@ -86,16 +92,22 @@ public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> fact
             await SummaryScheduler.QueueAsync(context, documentId, sourceId.Value, ct);
             await transaction.CommitAsync(ct);
         }
+        _logger.LogInformation("Neue Zusammenfassung für Dokument {DocumentId} mit vorhandenem OCR-Text angefordert.", documentId);
         return await GetAsync(documentId, ct);
     }
 
+    /// <summary>Reserviert einen aktuellen Auftrag kurz in PostgreSQL. Die KI-Anfrage läuft danach außerhalb der Datenbanksperre.</summary>
     public async Task<SummaryClaimResult> ClaimAsync(SummarizeDocumentMessage message, CancellationToken ct)
     {
         await using var context = await factory.CreateDbContextAsync(ct);
         await using var transaction = await context.Database.BeginTransactionAsync(ct);
         await LockAsync(context, message.DocumentId, ct);
         var job = await context.SummaryJobs.SingleOrDefaultAsync(job => job.DocumentId == message.DocumentId, ct);
-        if (!Matches(job, message) || job!.State is SummaryState.Completed or SummaryState.Failed) return new(false, null);
+        if (!Matches(job, message) || job!.State is SummaryState.Completed or SummaryState.Failed)
+        {
+            _logger.LogDebug("KI-Auftrag {MessageId} für Dokument {DocumentId} ist erledigt oder überholt und wird übersprungen.", message.MessageId, message.DocumentId);
+            return new(false, null);
+        }
         var now = DateTime.UtcNow;
         if ((job.State == SummaryState.Summarizing && job.LeaseUntil > now) || job.NextAttemptAt > now) return new(true, null);
         if (job.Attempts >= processing.Value.MaxAttempts)
@@ -103,25 +115,32 @@ public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> fact
             SummaryScheduler.Fail(context, job, "AttemptLimitReached", "The summary attempt limit was reached after interrupted worker attempts.");
             await context.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            _logger.LogError("KI-Auftrag für Dokument {DocumentId} nach {Attempts} unterbrochenen Versuchen endgültig beendet.", job.DocumentId, job.Attempts);
             return new(false, null);
         }
         var text = await (from source in context.DocumentTexts
                           join doc in context.Documents on source.DocumentId equals doc.Id
                           where doc.Id == message.DocumentId && source.JobId == job.SourceJobId && source.StorageKey == doc.StorageKey
                           select source.Text).SingleOrDefaultAsync(ct);
-        if (text is null) return new(false, null);
+        if (text is null)
+        {
+            _logger.LogWarning("KI-Auftrag {JobId} für Dokument {DocumentId} übersprungen: Der zugehörige aktuelle OCR-Text fehlt.", job.JobId, job.DocumentId);
+            return new(false, null);
+        }
         job.State = SummaryState.Summarizing;
         job.Attempts++;
         job.UpdatedAt = now;
         job.NextAttemptAt = null;
         job.LeaseId = Guid.NewGuid();
-        // Shared lease is validated by worker setup against the provider timeout.
+        // Beim Start wird geprüft, ob die gemeinsame Bearbeitungszeit den Anbieterzugriff samt Speichern abdeckt.
         job.LeaseUntil = now.AddSeconds(processing.Value.LeaseSeconds);
         await context.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        _logger.LogInformation("KI-Auftrag {JobId} für Dokument {DocumentId} übernommen; Versuch {Attempt}, Freigabe bis {LeaseUntil}.", job.JobId, job.DocumentId, job.Attempts, job.LeaseUntil);
         return new(false, new SummaryClaim(message, job.LeaseId.Value, text));
     }
 
+    /// <summary>Speichert Ergebnis oder Wiederholungsauftrag nur, solange derselbe Worker noch denselben aktuellen Auftrag besitzt.</summary>
     public async Task FinishAsync(SummaryClaim claim, SummaryGeneration? result, string? code, string? error, bool retryable, CancellationToken ct)
     {
         if (code is null && result is null) throw new ArgumentException("A successful summary requires a result.", nameof(result));
@@ -129,7 +148,11 @@ public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> fact
         await using var transaction = await context.Database.BeginTransactionAsync(ct);
         await LockAsync(context, claim.Message.DocumentId, ct);
         var job = await context.SummaryJobs.SingleOrDefaultAsync(job => job.DocumentId == claim.Message.DocumentId, ct);
-        if (!Matches(job, claim.Message) || job!.State != SummaryState.Summarizing || job.LeaseId != claim.LeaseId) return;
+        if (!Matches(job, claim.Message) || job!.State != SummaryState.Summarizing || job.LeaseId != claim.LeaseId)
+        {
+            _logger.LogDebug("Verspätetes KI-Ergebnis für Dokument {DocumentId}, Auftrag {JobId} verworfen.", claim.Message.DocumentId, claim.Message.JobId);
+            return;
+        }
         job.UpdatedAt = DateTime.UtcNow;
         job.LeaseId = null;
         job.LeaseUntil = null;
@@ -161,6 +184,9 @@ public sealed class SummaryRepository(IDbContextFactory<PaperlessDbContext> fact
         else SummaryScheduler.Fail(context, job, code, error!);
         await context.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        var level = job.State == SummaryState.Failed ? LogLevel.Error : job.State == SummaryState.RetryScheduled ? LogLevel.Warning : LogLevel.Information;
+        _logger.Log(level, "KI-Auftrag {JobId} für Dokument {DocumentId} gespeichert: {State}, Versuch {Attempt}, Fehlercode {ErrorCode}, nächster Versuch {NextAttemptAt}.",
+            job.JobId, job.DocumentId, job.State, job.Attempts, job.LastErrorCode, job.NextAttemptAt);
     }
 
     private static bool Matches(SummaryJob? job, SummarizeDocumentMessage message) =>
