@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Paperless.Application.Configuration;
 
 namespace Paperless.REST.DTOs;
 
@@ -6,10 +7,10 @@ namespace Paperless.REST.DTOs;
 public class TagRequest
 {
     /// <summary>A nonblank name, at most 100 characters; unique ignoring case and Unicode compatibility differences.</summary>
-    [Required, StringLength(100)]
+    [Required, StringLength(ContentLimits.MaxTagNameCharacters)]
     public string Name { get; set; } = "";
     /// <summary>An optional description of at most 1,000 characters; null clears it on update.</summary>
-    [StringLength(1000)]
+    [StringLength(ContentLimits.MaxTagDescriptionCharacters)]
     public string? Description { get; set; }
 }
 
@@ -17,6 +18,6 @@ public class TagRequest
 public class DocumentTagsRequest
 {
     /// <summary>At most 50 distinct positive IDs of existing tags. An empty array removes all assignments; null is invalid.</summary>
-    [Required, MaxLength(50)]
+    [Required, MaxLength(ContentLimits.MaxTagsPerDocument)]
     public int[]? TagIds { get; set; }
 }

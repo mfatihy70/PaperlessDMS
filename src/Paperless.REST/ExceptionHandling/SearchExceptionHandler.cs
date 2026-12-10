@@ -9,7 +9,7 @@ public sealed class SearchExceptionHandler(IProblemDetailsService problemDetails
     {
         if (exception is not SearchException failure) return false;
         var status = failure.Retryable ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status502BadGateway;
-        logger.LogWarning("Search request failed with {Code} ({Status}).", failure.Code, status);
+        logger.LogWarning("Suchzugriff fehlgeschlagen: {ErrorCode}, HTTP-Status {Status}.", failure.Code, status);
         context.Response.StatusCode = status;
         await problemDetails.WriteAsync(new ProblemDetailsContext
         {

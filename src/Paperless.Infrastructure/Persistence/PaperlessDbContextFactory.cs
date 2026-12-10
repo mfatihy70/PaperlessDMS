@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore.Design;
 
 namespace Paperless.Infrastructure.Persistence;
 
-/// <summary>Lets EF tooling inspect the model without starting the HTTP application or migrating a database.</summary>
+/// <summary>Erzeugt für EF-Werkzeuge einen DbContext ohne Webserver, Worker oder externe Dienste. Die Verbindung kommt ausschließlich aus der lokalen Konfiguration.</summary>
 public sealed class PaperlessDbContextFactory : IDesignTimeDbContextFactory<PaperlessDbContext>
 {
     public PaperlessDbContext CreateDbContext(string[] args)

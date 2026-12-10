@@ -9,6 +9,7 @@ using RabbitMQ.Client.Events;
 
 namespace Paperless.Infrastructure.Search;
 
+/// <summary>Empfängt Indexaufträge und prüft Version sowie Kennungen, bevor die gespeicherte Quelle gelesen wird.</summary>
 public sealed class SearchIndexWorker(IServiceScopeFactory scopes, IOptions<ProcessingOptions> options, ILogger<SearchIndexWorker> logger)
     : RabbitConsumerWorker<IndexDocumentMessage>(scopes, options, logger)
 {
@@ -23,7 +24,7 @@ public sealed class SearchIndexWorker(IServiceScopeFactory scopes, IOptions<Proc
         try
         {
             var message = JsonSerializer.Deserialize<IndexDocumentMessage>(delivery.Body.Span, ProcessingScheduler.Json);
-            return message is { SchemaVersion: 1, DocumentId: > 0, Revision: > 0 } && message.MessageId != Guid.Empty &&
+            return message is { SchemaVersion: MessagingLimits.MessageSchemaVersion, DocumentId: > 0, Revision: > 0 } && message.MessageId != Guid.Empty &&
                 Guid.TryParse(delivery.BasicProperties.MessageId, out var id) && id == message.MessageId ? message : null;
         }
         catch (JsonException) { return null; }

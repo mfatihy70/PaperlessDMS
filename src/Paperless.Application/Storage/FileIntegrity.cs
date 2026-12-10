@@ -3,6 +3,7 @@ using Paperless.Application.Exceptions;
 
 namespace Paperless.Application.Storage;
 
+/// <summary>Vergleicht Dateigröße und SHA-256-Prüfsumme, damit beschädigte oder falsche Originale nicht unbemerkt verwendet werden.</summary>
 public static class FileIntegrity
 {
     public static string Sha256(byte[] content) => Convert.ToHexString(SHA256.HashData(content));

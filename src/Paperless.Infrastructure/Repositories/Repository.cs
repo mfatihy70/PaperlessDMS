@@ -5,6 +5,7 @@ using Paperless.Infrastructure.Persistence;
 
 namespace Paperless.Infrastructure.Repositories;
 
+/// <summary>Bündelt einfache EF-Zugriffe. Änderungen werden erst mit SaveChangesAsync dauerhaft gespeichert.</summary>
 public class Repository<T> : IRepository<T> where T : class
 {
     protected readonly PaperlessDbContext _context;

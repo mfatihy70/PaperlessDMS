@@ -2,6 +2,7 @@ using RabbitMQ.Client;
 
 namespace Paperless.Infrastructure.Processing;
 
+/// <summary>Richtet dauerhafte Warteschlangen ein. Normale und endgültig fehlgeschlagene Aufträge bleiben getrennt, damit Fehler untersuchbar sind.</summary>
 internal static class RabbitTransport
 {
     internal const string Exchange = "paperless.processing";
@@ -30,21 +31,23 @@ internal static class RabbitTransport
             UserName = options.UserName,
             Password = options.Password,
             VirtualHost = options.VirtualHost,
+            // Publisher und Worker bauen nach einem Fehler selbst neu auf und behandeln auch einen fehlgeschlagenen Erststart.
             AutomaticRecoveryEnabled = false,
-            // Leave room for IPv4 fallback and channel setup inside the publisher's total deadline.
-            RequestedConnectionTimeout = TimeSpan.FromSeconds(options.BrokerTimeoutSeconds / 3d),
+            // Ein Zeitlimit umfasst auch Adress-Fallback und Kanaleinrichtung. Die Verbindung wird anschließend wiederverwendet.
+            RequestedConnectionTimeout = TimeSpan.FromSeconds(options.BrokerTimeoutSeconds / MessagingLimits.ConnectionTimeoutDivisor),
             ContinuationTimeout = TimeSpan.FromSeconds(options.BrokerTimeoutSeconds),
-            RequestedHeartbeat = TimeSpan.FromSeconds(30),
+            RequestedHeartbeat = TimeSpan.FromSeconds(MessagingLimits.HeartbeatSeconds),
             Ssl = new SslOption { Enabled = options.UseSsl, ServerName = options.HostName }
         };
         return await factory.CreateConnectionAsync(name, cancellationToken);
     }
 
+    /// <summary>Verwendet Quorum-Warteschlangen für bestätigte Weiterleitung in die Fehlerwarteschlange. Der lokale Einzelserver erhält dadurch keine zusätzliche Ausfallsicherheit gegen einen Serververlust.</summary>
     internal static async Task DeclareAsync(IChannel channel, CancellationToken cancellationToken)
     {
         await channel.ExchangeDeclareAsync(DeadExchange, ExchangeType.Direct, durable: true, cancellationToken: cancellationToken);
         await channel.QueueDeclareAsync(DeadQueue, durable: true, exclusive: false, autoDelete: false,
-            arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-overflow"] = "reject-publish", ["x-max-length"] = 10000 },
+            arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-overflow"] = "reject-publish", ["x-max-length"] = MessagingLimits.MaxQueuedMessages },
             cancellationToken: cancellationToken);
         await channel.QueueBindAsync(DeadQueue, DeadExchange, DeadRoutingKey, cancellationToken: cancellationToken);
         await channel.ExchangeDeclareAsync(Exchange, ExchangeType.Direct, durable: true, cancellationToken: cancellationToken);
@@ -56,13 +59,13 @@ internal static class RabbitTransport
                 ["x-dead-letter-routing-key"] = DeadRoutingKey,
                 ["x-dead-letter-strategy"] = "at-least-once",
                 ["x-overflow"] = "reject-publish",
-                ["x-delivery-limit"] = 20,
-                ["x-max-length"] = 10000
+                ["x-delivery-limit"] = MessagingLimits.MaxBrokerDeliveries,
+                ["x-max-length"] = MessagingLimits.MaxQueuedMessages
             }, cancellationToken: cancellationToken);
         await channel.QueueBindAsync(Queue, Exchange, RoutingKey, cancellationToken: cancellationToken);
         await channel.ExchangeDeclareAsync(IndexDeadExchange, ExchangeType.Direct, durable: true, cancellationToken: cancellationToken);
         await channel.QueueDeclareAsync(IndexDeadQueue, durable: true, exclusive: false, autoDelete: false,
-            arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-overflow"] = "reject-publish", ["x-max-length"] = 10000 },
+            arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-overflow"] = "reject-publish", ["x-max-length"] = MessagingLimits.MaxQueuedMessages },
             cancellationToken: cancellationToken);
         await channel.QueueBindAsync(IndexDeadQueue, IndexDeadExchange, DeadRoutingKey, cancellationToken: cancellationToken);
         await channel.ExchangeDeclareAsync(IndexExchange, ExchangeType.Direct, durable: true, cancellationToken: cancellationToken);
@@ -74,13 +77,13 @@ internal static class RabbitTransport
                 ["x-dead-letter-routing-key"] = DeadRoutingKey,
                 ["x-dead-letter-strategy"] = "at-least-once",
                 ["x-overflow"] = "reject-publish",
-                ["x-delivery-limit"] = 20,
-                ["x-max-length"] = 10000
+                ["x-delivery-limit"] = MessagingLimits.MaxBrokerDeliveries,
+                ["x-max-length"] = MessagingLimits.MaxQueuedMessages
             }, cancellationToken: cancellationToken);
         await channel.QueueBindAsync(IndexQueue, IndexExchange, IndexRoutingKey, cancellationToken: cancellationToken);
         await channel.ExchangeDeclareAsync(SummaryDeadExchange, ExchangeType.Direct, durable: true, cancellationToken: cancellationToken);
         await channel.QueueDeclareAsync(SummaryDeadQueue, durable: true, exclusive: false, autoDelete: false,
-            arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-overflow"] = "reject-publish", ["x-max-length"] = 10000 },
+            arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-overflow"] = "reject-publish", ["x-max-length"] = MessagingLimits.MaxQueuedMessages },
             cancellationToken: cancellationToken);
         await channel.QueueBindAsync(SummaryDeadQueue, SummaryDeadExchange, DeadRoutingKey, cancellationToken: cancellationToken);
         await channel.ExchangeDeclareAsync(SummaryExchange, ExchangeType.Direct, durable: true, cancellationToken: cancellationToken);
@@ -92,8 +95,8 @@ internal static class RabbitTransport
                 ["x-dead-letter-routing-key"] = DeadRoutingKey,
                 ["x-dead-letter-strategy"] = "at-least-once",
                 ["x-overflow"] = "reject-publish",
-                ["x-delivery-limit"] = 20,
-                ["x-max-length"] = 10000
+                ["x-delivery-limit"] = MessagingLimits.MaxBrokerDeliveries,
+                ["x-max-length"] = MessagingLimits.MaxQueuedMessages
             }, cancellationToken: cancellationToken);
         await channel.QueueBindAsync(SummaryQueue, SummaryExchange, SummaryRoutingKey, cancellationToken: cancellationToken);
     }

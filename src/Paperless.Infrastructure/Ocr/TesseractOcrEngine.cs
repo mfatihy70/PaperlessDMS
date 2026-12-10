@@ -13,10 +13,35 @@ using Paperless.Application.Exceptions;
 
 namespace Paperless.Infrastructure.Ocr;
 
+/// <summary>Liest vorhandenen Text direkt und verwendet Tesseract für Scans. Zeit-, Größen- und Seitengrenzen begrenzen fremde Dokumente und externe Werkzeuge.</summary>
 public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<TesseractOcrEngine> logger) : IOcrEngine
 {
+    /// <summary>Unter 32 Buchstaben/Ziffern wird ein zweiter Erkennungsmodus versucht. Das entspricht grob einem kurzen Satz und ist eine Heuristik, keine Qualitätsgarantie.</summary>
     private const int MinimumRecognizedCharacters = 32;
+    /// <summary>4 Ki Zeichen pro Lesevorgang halten Zwischenpuffer klein und vermeiden zeichenweises Lesen.</summary>
+    private const int ReadBufferCharacters = 4096;
+    /// <summary>64 Ki Zeichen reichen für Werkzeug-Metadaten; darüber wird weiter geleert, aber nichts zusätzlich im Speicher gehalten.</summary>
+    private const int MaxToolOutputCharacters = 65_536;
+    /// <summary>20 Sekunden geben installierten Werkzeugen Zeit für die kurze Versions-/Sprachprüfung, ohne den Start unbegrenzt aufzuhalten.</summary>
+    private const int DependencyCheckTimeoutSeconds = 20;
+    /// <summary>Fünf Sekunden erlauben das Beenden eines abgebrochenen Werkzeugprozesses innerhalb der Reserve des OCR-Auftrags.</summary>
+    private const int ToolShutdownTimeoutSeconds = 5;
+    /// <summary>UTF-8 benötigt höchstens vier Bytes je Unicode-Zeichen; diese Formatgrenze begrenzt die Ergebnisdatei vor dem Einlesen.</summary>
+    private const long MaxUtf8BytesPerCharacter = 4;
+    /// <summary>XML-Markierungen brauchen mehr Platz als ihr Text. Faktor 16 ist ein großzügiger Startpuffer, der aufgeblähte Dokumentpakete trotzdem begrenzt.</summary>
+    private const int XmlMarkupSizeFactor = 16;
+    /// <summary>256 Zeichen reichen für die feste ODT-Medientypangabe; eine größere Paketdatei wird nicht als Kennung eingelesen.</summary>
+    private const int MaxMimeTypeCharacters = 256;
+    /// <summary>Zwei native Threads passen zum bestehenden Docker-CPU-Limit und lassen parallel laufenden Diensten Rechenzeit.</summary>
+    private const int MaxNativeThreads = 2;
+    /// <summary>Tesseract-Vorgabe: Modus 1 verwendet die LSTM-Erkennung.</summary>
+    private const string LstmEngineMode = "1";
+    /// <summary>Tesseract-Vorgabe: Modus 3 erkennt die Seitenaufteilung automatisch und ist der erste Versuch für normale Dokumentseiten.</summary>
+    private const string AutomaticPageSegmentation = "3";
+    /// <summary>Tesseract-Vorgabe: Modus 12 sucht verstreuten Text samt Ausrichtung; der zusätzliche Versuch hilft bei schlecht erkannten bzw. gedrehten Vorlagen.</summary>
+    private const string SparseTextWithOrientation = "12";
 
+    /// <summary>Bevorzugt eingebetteten PDF- bzw. Office-Text. Gescannte Seiten werden einzeln erkannt; temporäre Dateien werden auch nach Fehlern aufgeräumt.</summary>
     public async Task<OcrExtraction> ExtractAsync(byte[] original, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -25,6 +50,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         try
         {
             var format = DetectFormat(original);
+            logger.LogInformation("Texterkennung gestartet: Format {Format}, Größe {SizeBytes} Bytes.", format, original.Length);
             if (format is "docx" or "odt")
                 return await ExtractOpenXmlTextAsync(original, format, timeout.Token);
             if (format == "txt")
@@ -42,7 +68,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
                 var nativeText = new StringBuilder();
                 await AppendTextAsync(nativeOutput, nativeText, timeout.Token);
                 if (ContainsRecognizedText(nativeText))
-                    return new OcrExtraction(nativeText.ToString().Trim(), pages, options.Value.Languages);
+                    return LogExtraction(new OcrExtraction(nativeText.ToString().Trim(), pages, options.Value.Languages), "PDF-Text");
             }
             var text = new StringBuilder();
             for (var page = 1; page <= pages; page++)
@@ -58,16 +84,16 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
                 }
                 var output = Path.Combine(directory, "recognized");
                 await RequireSuccessAsync(options.Value.TesseractPath,
-                    [image, output, "-l", options.Value.Languages, "--oem", "1", "--psm", "3", "txt"], timeout.Token);
+                    [image, output, "-l", options.Value.Languages, "--oem", LstmEngineMode, "--psm", AutomaticPageSegmentation, "txt"], timeout.Token);
                 var recognizedText = output + ".txt";
                 var recognizedCharacters = await CountRecognizedCharactersAsync(
                     recognizedText, MinimumRecognizedCharacters, timeout.Token);
                 if (recognizedCharacters < MinimumRecognizedCharacters)
                 {
-                    // Sparse-text segmentation can recover rotated certificates missed by the regular page pass.
+                    // Bei sehr wenig erkanntem Text wird zusätzlich nach verstreuten und gedrehten Textstellen gesucht.
                     var sparseOutput = output + "-sparse";
                     await RequireSuccessAsync(options.Value.TesseractPath,
-                        [image, sparseOutput, "-l", options.Value.Languages, "--oem", "1", "--psm", "12", "txt"], timeout.Token);
+                        [image, sparseOutput, "-l", options.Value.Languages, "--oem", LstmEngineMode, "--psm", SparseTextWithOrientation, "txt"], timeout.Token);
                     var sparseText = sparseOutput + ".txt";
                     if (await CountRecognizedCharactersAsync(sparseText, recognizedCharacters + 1, timeout.Token) > recognizedCharacters)
                     {
@@ -84,7 +110,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
                 File.Delete(recognizedText);
                 if (format == "pdf") File.Delete(image);
             }
-            return new OcrExtraction(text.ToString().Replace("\0", string.Empty).Trim(), pages, options.Value.Languages);
+            return LogExtraction(new OcrExtraction(text.ToString().Replace("\0", string.Empty).Trim(), pages, options.Value.Languages), "Tesseract");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -107,15 +133,21 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
             try { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                logger.LogWarning("Could not remove OCR temporary directory {Directory} ({FailureType}).", directory, exception.GetType().Name);
+                logger.LogWarning("Temporäres OCR-Verzeichnis {Directory} konnte nicht entfernt werden ({FailureType}).", directory, exception.GetType().Name);
             }
         }
+    }
+
+    private OcrExtraction LogExtraction(OcrExtraction extraction, string source)
+    {
+        logger.LogInformation("Texterkennung abgeschlossen: Quelle {Source}, {PageCount} Seiten, {CharacterCount} Zeichen.", source, extraction.PageCount, extraction.Text.Length);
+        return extraction;
     }
 
     internal async Task ValidateDependenciesAsync(CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        timeout.CancelAfter(TimeSpan.FromSeconds(DependencyCheckTimeoutSeconds));
         var languages = await RequireSuccessAsync(options.Value.TesseractPath, ["--list-langs"], timeout.Token);
         var installed = languages.Split('\n').Select(line => line.Trim()).ToHashSet(StringComparer.Ordinal);
         if (options.Value.Languages.Split('+').Any(language => !installed.Contains(language)))
@@ -123,7 +155,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         await RequireSuccessAsync(options.Value.PdfInfoPath, ["-v"], timeout.Token);
         await RequireSuccessAsync(options.Value.PdfToPpmPath, ["-v"], timeout.Token);
         await RequireSuccessAsync(options.Value.PdfToTextPath, ["-v"], timeout.Token);
-        logger.LogInformation("OCR tools are available; languages {Languages}, page limit {MaxPages}, timeout {TimeoutSeconds}s.",
+        logger.LogInformation("OCR-Werkzeuge verfügbar; Sprachen {Languages}, höchstens {MaxPages} Seiten, Zeitlimit {TimeoutSeconds} Sekunden.",
             options.Value.Languages, options.Value.MaxPages, options.Value.TimeoutSeconds);
     }
 
@@ -132,7 +164,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         var info = await RequireSuccessAsync(options.Value.PdfInfoPath, ["-enc", "UTF-8", input], cancellationToken);
         if (Regex.IsMatch(info, @"^Encrypted:\s+yes\b", RegexOptions.Multiline | RegexOptions.CultureInvariant))
             throw new OcrException("EncryptedDocument", "Encrypted PDFs are not supported for OCR. Upload an unencrypted original.", false);
-        // The actual page-count line follows user-controlled metadata such as a multiline title.
+        // Die tatsächliche Seitenzahl folgt nach fremden Metadaten wie einem mehrzeiligen Titel.
         var matches = Regex.Matches(info, @"^Pages:\s+(\d+)\s*$", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         var match = matches.Count > 0 ? matches[^1] : Match.Empty;
         if (!match.Success || !int.TryParse(match.Groups[1].Value, CultureInfo.InvariantCulture, out var pages) || pages < 1)
@@ -145,10 +177,10 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
     private async Task AppendTextAsync(string path, StringBuilder target, CancellationToken cancellationToken)
     {
         await using var stream = File.OpenRead(path);
-        if (stream.Length > 4L * options.Value.MaxTextCharacters)
+        if (stream.Length > MaxUtf8BytesPerCharacter * options.Value.MaxTextCharacters)
             throw TextLimitExceeded();
         using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
-        var buffer = new char[4096];
+        var buffer = new char[ReadBufferCharacters];
         int count;
         while ((count = await reader.ReadAsync(buffer, cancellationToken)) > 0)
         {
@@ -165,7 +197,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
     {
         await using var stream = File.OpenRead(path);
         using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
-        var buffer = new char[4096];
+        var buffer = new char[ReadBufferCharacters];
         var recognized = 0;
         int count;
         while ((count = await reader.ReadAsync(buffer, cancellationToken)) > 0)
@@ -178,6 +210,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         return recognized;
     }
 
+    /// <summary>Erkennt Inhalte anhand ihrer Dateikennung. Die festen Bytes und Positionen bei PNG/JPEG sind Formatvorgaben und keine frei gewählten Grenzwerte.</summary>
     private static string DetectFormat(byte[] bytes)
     {
         var data = bytes.AsSpan();
@@ -191,10 +224,10 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
                 using var archive = new ZipArchive(new MemoryStream(bytes, writable: false), ZipArchiveMode.Read);
                 if (archive.GetEntry("word/document.xml") is not null) return "docx";
                 if (archive.GetEntry("content.xml") is not null &&
-                    archive.GetEntry("mimetype") is { Length: <= 256 } mimeType)
+                    archive.GetEntry("mimetype") is { Length: <= MaxMimeTypeCharacters } mimeType)
                 {
                     using var reader = new StreamReader(mimeType.Open(), Encoding.ASCII);
-                    var mime = new char[256];
+                    var mime = new char[MaxMimeTypeCharacters];
                     var count = reader.ReadBlock(mime, 0, mime.Length);
                     if (new string(mime, 0, count) == "application/vnd.oasis.opendocument.text") return "odt";
                 }
@@ -208,6 +241,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         throw new OcrException("UnsupportedDocumentFormat", "Text extraction supports PDF, DOCX, ODT, text, PNG and JPEG originals. The uploaded original remains available for download.", false);
     }
 
+    /// <summary>Liest nur Textbestandteile aus DOCX/ODT und verbietet externe XML-Verweise. Eine eigene Grenze verhindert übergroße entpackte Inhalte.</summary>
     private async Task<OcrExtraction> ExtractOpenXmlTextAsync(byte[] original, string format, CancellationToken cancellationToken)
     {
         using var stream = new MemoryStream(original, writable: false);
@@ -222,7 +256,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         if (selectedEntries.Length == 0)
             throw new OcrException("InvalidDocument", "The document package contains no readable text content.", false);
 
-        var maxXmlBytes = (long)options.Value.MaxTextCharacters * 16;
+        var maxXmlBytes = (long)options.Value.MaxTextCharacters * XmlMarkupSizeFactor;
         if (selectedEntries.Sum(entry => entry.Length) > maxXmlBytes)
             throw TextLimitExceeded();
 
@@ -265,7 +299,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
             AppendWithinLimit(text, "\n");
         }
 
-        return new OcrExtraction(text.ToString().Trim(), 1, "native");
+        return LogExtraction(new OcrExtraction(text.ToString().Trim(), 1, "native"), format);
     }
 
     private OcrExtraction ExtractPlainText(byte[] bytes)
@@ -284,7 +318,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
             throw new OcrException("InvalidDocument", "The text document contains invalid character encoding.", false, exception);
         }
         if (text.Length > options.Value.MaxTextCharacters) throw TextLimitExceeded();
-        return new OcrExtraction(text.Trim(), 1, "native");
+        return LogExtraction(new OcrExtraction(text.Trim(), 1, "native"), "Textdatei");
     }
 
     private static bool IsPlainText(byte[] bytes)
@@ -346,6 +380,7 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         return (0, 0);
     }
 
+    /// <summary>Startet das Werkzeug ohne Shell, liest beide Ausgaben gleichzeitig und beendet es bei Abbruch, damit keine Prozesse oder vollen Ausgabepuffer hängen bleiben.</summary>
     private async Task<string> RequireSuccessAsync(string executable, string[] arguments, CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo(executable)
@@ -358,8 +393,9 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         start.Environment["LC_ALL"] = "C";
-        start.Environment["OMP_THREAD_LIMIT"] = "2";
+        start.Environment["OMP_THREAD_LIMIT"] = MaxNativeThreads.ToString(CultureInfo.InvariantCulture);
         using var process = new Process { StartInfo = start };
+        logger.LogDebug("OCR-Werkzeug {Tool} wird gestartet.", Path.GetFileName(executable));
         process.Start();
         var stdout = DrainAsync(process.StandardOutput, cancellationToken);
         var stderr = DrainAsync(process.StandardError, cancellationToken);
@@ -370,11 +406,12 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
             await stderr;
             if (process.ExitCode != 0)
             {
-                logger.LogWarning("OCR tool {Tool} failed with exit code {ExitCode}.", Path.GetFileName(executable), process.ExitCode);
+                logger.LogWarning("OCR-Werkzeug {Tool} mit Fehlercode {ExitCode} beendet.", Path.GetFileName(executable), process.ExitCode);
                 throw new OcrException("InvalidDocument", "The document could not be read by the OCR tools. Check whether it is damaged or password-protected.", false);
             }
             if (output.Truncated)
                 throw new OcrException("InvalidDocument", "The OCR tool output exceeds the supported metadata limit.", false);
+            logger.LogDebug("OCR-Werkzeug {Tool} erfolgreich beendet.", Path.GetFileName(executable));
             return output.Text;
         }
         catch
@@ -383,10 +420,10 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
             {
                 try { process.Kill(entireProcessTree: true); }
                 catch (InvalidOperationException) when (process.HasExited) { }
-                using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(ToolShutdownTimeoutSeconds));
                 await process.WaitForExitAsync(shutdown.Token);
             }
-            // Observe both readers even when cancellation or native execution failed.
+            // Beide Ausgabeströme auch bei Fehler oder Abbruch beenden; sonst können Leseaufgaben unbemerkt weiterlaufen.
             try { await Task.WhenAll(stdout, stderr); }
             catch (OperationCanceledException) { }
             throw;
@@ -396,12 +433,12 @@ public sealed class TesseractOcrEngine(IOptions<OcrOptions> options, ILogger<Tes
     private static async Task<(string Text, bool Truncated)> DrainAsync(StreamReader reader, CancellationToken cancellationToken)
     {
         var captured = new StringBuilder();
-        var buffer = new char[4096];
+        var buffer = new char[ReadBufferCharacters];
         var truncated = false;
         int count;
         while ((count = await reader.ReadAsync(buffer, cancellationToken)) > 0)
         {
-            var remaining = 65_536 - captured.Length;
+            var remaining = MaxToolOutputCharacters - captured.Length;
             if (count > remaining) truncated = true;
             if (remaining > 0) captured.Append(buffer, 0, Math.Min(count, remaining));
         }
