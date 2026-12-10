@@ -149,7 +149,7 @@ public static class DependencyInjection
             .Validate(o => o.Languages is { Length: > 0 and <= 64 } &&
                 System.Text.RegularExpressions.Regex.IsMatch(o.Languages, "^[a-z]{3}(\\+[a-z]{3})*$"),
                 "Ocr:Languages must contain installed language codes such as deu+eng.")
-            .Validate(o => new[] { o.TesseractPath, o.PdfInfoPath, o.PdfToPpmPath }
+            .Validate(o => new[] { o.TesseractPath, o.PdfInfoPath, o.PdfToPpmPath, o.PdfToTextPath }
                 .All(path => !string.IsNullOrWhiteSpace(path) && !path.Any(char.IsControl)), "OCR tool paths are required.")
             .Validate(o => o.TimeoutSeconds is >= 1 and <= 300 && o.MaxPages is >= 1 and <= 100 &&
                 o.MaxTextCharacters is >= 1 and <= 1_000_000 && o.RenderDimension is >= 1000 and <= 6000 &&

@@ -1,46 +1,44 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { of, Subject, throwError } from 'rxjs';
+import {
+  DataChangeEvent,
+  DocumentItem,
+  DocumentSearchResult,
+  DocumentService,
+} from '../../services/document.service';
 import { Search } from './search';
-import { DataChangeEvent, DocumentItem, DocumentService } from '../../services/document.service';
 
 describe('Search', () => {
   let component: Search;
   let fixture: ComponentFixture<Search>;
   let documentService: {
-    getDocuments: ReturnType<typeof vi.fn>;
+    searchDocuments: ReturnType<typeof vi.fn>;
     dataChanged$: Subject<DataChangeEvent>;
   };
 
-  const documents: DocumentItem[] = [
-    {
-      id: 1,
-      title: 'Invoice',
-      fileName: 'invoice-2026.pdf',
-      contentType: 'application/pdf',
-      fileSizeBytes: 1024,
-      createdAt: '2026-01-01',
-      categoryId: 1,
-      categoryName: 'Finance',
-      hasFile: true,
-    },
-    {
-      id: 2,
-      title: 'Agreement',
-      fileName: 'agreement.docx',
-      contentType: 'application/docx',
-      fileSizeBytes: 2048,
-      createdAt: '2026-01-02',
-      categoryId: 2,
-      categoryName: 'Legal',
-      hasFile: true,
-    },
-  ];
+  const document: DocumentItem = {
+    id: 1,
+    title: 'Agreement',
+    fileName: 'agreement.pdf',
+    contentType: 'application/pdf',
+    fileSizeBytes: 1024,
+    createdAt: '2026-01-01',
+    hasFile: true,
+  };
+  const results: DocumentSearchResult = {
+    items: [{ document, score: 1.2, snippet: 'Hello from the document body' }],
+    isPartial: false,
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   beforeEach(async () => {
     documentService = {
-      getDocuments: vi.fn().mockReturnValue(of(documents)),
+      searchDocuments: vi.fn().mockReturnValue(of({ items: [], isPartial: false })),
       dataChanged$: new Subject<DataChangeEvent>(),
     };
 
@@ -52,7 +50,6 @@ describe('Search', () => {
     fixture = TestBed.createComponent(Search);
     component = fixture.componentInstance;
     fixture.detectChanges();
-    await fixture.whenStable();
   });
 
   function searchFor(term: string): void {
@@ -66,59 +63,89 @@ describe('Search', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should filter by file name and category, ignoring case', () => {
-    searchFor('FIN');
+  it('searches recognized document content and shows results even when the file name does not match', () => {
+    documentService.searchDocuments.mockReturnValue(of(results));
 
-    expect(component.filteredDocuments().map((document) => document.id)).toEqual([1]);
+    searchFor('Hello');
 
-    searchFor('agreement');
-    expect(component.filteredDocuments().map((document) => document.id)).toEqual([2]);
-  });
-
-  it('should show document results that link to the preview page', () => {
-    searchFor('legal');
-
+    expect(documentService.searchDocuments).toHaveBeenCalledWith('Hello');
     const result = fixture.nativeElement.querySelector('.search-results a') as HTMLAnchorElement;
-    expect(result.textContent).toContain('agreement.docx');
-    expect(result.getAttribute('href')).toBe('/documents/2');
+    expect(result.textContent).toContain('agreement.pdf');
+    expect(result.textContent).toContain('Hello from the document body');
+    expect(result.getAttribute('href')).toBe('/documents/1');
   });
 
-  it('should reload documents after document or category changes', () => {
-    const updatedDocuments = [
-      ...documents,
-      {
-        id: 3,
-        title: 'New invoice',
-        fileName: 'new-invoice.pdf',
-        contentType: 'application/pdf',
-        fileSizeBytes: 512,
-        createdAt: '2026-01-03',
-        categoryName: 'Finance',
-        hasFile: true,
-      },
-    ];
-    documentService.getDocuments.mockReturnValue(of(updatedDocuments));
+  it('passes short prefix queries to the backend without filtering them locally', () => {
+    documentService.searchDocuments.mockReturnValue(
+      of({
+        ...results,
+        items: [
+          {
+            ...results.items[0],
+            document: { ...document, title: 'aimjourney', fileName: 'aimjourney.pdf' },
+          },
+        ],
+      }),
+    );
 
-    searchFor('new-invoice');
-    expect(component.filteredDocuments()).toHaveLength(0);
+    searchFor('ai');
+
+    expect(documentService.searchDocuments).toHaveBeenCalledWith('ai');
+    expect(fixture.nativeElement.textContent).toContain('aimjourney.pdf');
+  });
+
+  it('refreshes after upload when OCR has not yet been queued', async () => {
+    vi.useFakeTimers();
+    searchFor('Hello');
+    documentService.searchDocuments
+      .mockReturnValueOnce(of({ items: [], isPartial: false }))
+      .mockReturnValueOnce(of(results));
 
     documentService.dataChanged$.next({ entity: 'document', action: 'created' });
     fixture.detectChanges();
 
-    expect(component.filteredDocuments().map((document) => document.id)).toEqual([3]);
+    expect(component.isRefreshing()).toBe(true);
+    expect(component.results()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    fixture.detectChanges();
 
-    documentService.dataChanged$.next({ entity: 'category', action: 'updated' });
-    expect(documentService.getDocuments).toHaveBeenCalledTimes(3);
+    expect(documentService.searchDocuments).toHaveBeenCalledTimes(3);
+    expect(component.results().map((hit) => hit.document.id)).toEqual([1]);
+    expect(component.isRefreshing()).toBe(false);
   });
 
-  it('should show an error when documents cannot be loaded', () => {
-    documentService.getDocuments.mockReturnValue(throwError(() => new Error('offline')));
-    fixture = TestBed.createComponent(Search);
-    component = fixture.componentInstance;
-    fixture.detectChanges();
-    searchFor('invoice');
+  it('refreshes partial results until indexing completes', async () => {
+    vi.useFakeTimers();
+    documentService.searchDocuments
+      .mockReturnValueOnce(of({ items: [], isPartial: true }))
+      .mockReturnValueOnce(of(results));
 
-    expect(component.errorMessage()).toBe('Could not load documents for search.');
-    expect(fixture.nativeElement.textContent).toContain('Could not load documents for search.');
+    searchFor('Hello');
+
+    expect(component.isPartial()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    fixture.detectChanges();
+
+    expect(documentService.searchDocuments).toHaveBeenCalledTimes(2);
+    expect(component.isPartial()).toBe(false);
+    expect(component.results().map((hit) => hit.document.id)).toEqual([1]);
+  });
+
+  it('clears results when the search term is cleared', () => {
+    documentService.searchDocuments.mockReturnValue(of(results));
+    searchFor('Hello');
+    searchFor('');
+
+    expect(component.results()).toEqual([]);
+    expect(documentService.searchDocuments).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an error when the search service is unavailable', () => {
+    documentService.searchDocuments.mockReturnValue(throwError(() => new Error('offline')));
+
+    searchFor('Hello');
+
+    expect(component.errorMessage()).toBe('Search is unavailable. Please try again.');
+    expect(fixture.nativeElement.textContent).toContain('Search is unavailable. Please try again.');
   });
 });

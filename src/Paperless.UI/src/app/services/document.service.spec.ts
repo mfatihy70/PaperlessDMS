@@ -82,6 +82,49 @@ describe('DocumentService', () => {
       req.flush(mockDoc);
     });
 
+    it('searchDocuments() searches indexed OCR content with the query and page size', () => {
+      service.searchDocuments('Hello', 10).subscribe((result) => {
+        expect(result.items).toHaveLength(1);
+        expect(result.items[0].document.fileName).toBe('HelloWorld.pdf');
+      });
+
+      const req = httpMock.expectOne(
+        (request) =>
+          request.url === '/api/documents/search' &&
+          request.params.get('q') === 'Hello' &&
+          request.params.get('pageSize') === '10',
+      );
+      expect(req.request.method).toBe('GET');
+      req.flush({
+        items: [
+          {
+            document: {
+              id: 8,
+              title: 'HelloWorld',
+              fileName: 'HelloWorld.pdf',
+              contentType: 'application/pdf',
+              fileSizeBytes: 1024,
+              createdAt: '2026-01-01',
+              hasFile: true,
+            },
+            score: 1,
+            snippet: 'Hello from the document body',
+          },
+        ],
+        isPartial: false,
+      });
+    });
+
+    it('getDocumentText() retrieves OCR text for a document', () => {
+      service.getDocumentText(42).subscribe((result) => {
+        expect(result).toEqual({ text: 'Recognized text', hasText: true });
+      });
+
+      const req = httpMock.expectOne('/api/documents/42/text');
+      expect(req.request.method).toBe('GET');
+      req.flush({ text: 'Recognized text', hasText: true });
+    });
+
     it('uploadDocument() sends the original file and category as multipart data', () => {
       const changes = observeChanges();
       const file = new File(['bytes'], 'document.odt', {

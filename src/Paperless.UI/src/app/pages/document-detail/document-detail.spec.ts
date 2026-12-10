@@ -1,4 +1,5 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { HttpErrorResponse } from '@angular/common/http';
 import { provideRouter, Router, ActivatedRoute } from '@angular/router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { of, throwError } from 'rxjs';
@@ -10,6 +11,7 @@ describe('DocumentDetail Page', () => {
   let component: DocumentDetail;
   let docServiceSpy: {
     getDocumentById: ReturnType<typeof vi.fn>;
+    getDocumentText: ReturnType<typeof vi.fn>;
     getCategories: ReturnType<typeof vi.fn>;
     updateDocument: ReturnType<typeof vi.fn>;
     deleteDocument: ReturnType<typeof vi.fn>;
@@ -33,6 +35,9 @@ describe('DocumentDetail Page', () => {
   beforeEach(async () => {
     docServiceSpy = {
       getDocumentById: vi.fn().mockReturnValue(of(mockDoc)),
+      getDocumentText: vi
+        .fn()
+        .mockReturnValue(of({ text: 'Recognized text from this document', hasText: true })),
       getCategories: vi.fn().mockReturnValue(of(mockCats)),
       updateDocument: vi.fn(),
       deleteDocument: vi.fn(),
@@ -68,8 +73,29 @@ describe('DocumentDetail Page', () => {
 
     expect(component.documentId()).toBe(42);
     expect(docServiceSpy.getDocumentById).toHaveBeenCalledWith(42);
+    expect(docServiceSpy.getDocumentText).toHaveBeenCalledWith(42);
     expect(component.document()?.title).toBe('Master Service Agreement');
     expect(component.isLoading()).toBe(false);
+  });
+
+  it('shows recognized OCR text in the document preview', () => {
+    fixture.detectChanges();
+
+    expect((fixture.nativeElement as HTMLElement).textContent).toContain(
+      'Recognized text from this document',
+    );
+  });
+
+  it('shows an informational message while OCR text is unavailable', () => {
+    docServiceSpy.getDocumentText.mockReturnValue(
+      throwError(() => new HttpErrorResponse({ status: 409 })),
+    );
+    fixture.detectChanges();
+
+    expect(component.isTextPending()).toBe(true);
+    expect((fixture.nativeElement as HTMLElement).textContent).toContain(
+      'refresh after OCR completes',
+    );
   });
 
   it('should toggle isEditing state', () => {

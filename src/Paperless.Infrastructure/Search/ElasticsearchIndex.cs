@@ -48,13 +48,38 @@ public sealed class ElasticsearchIndex(HttpClient client, IOptions<SearchOptions
             ["operator"] = "and"
         };
         if (query.Fuzzy) { match["fuzziness"] = "AUTO"; match["prefix_length"] = 1; match["max_expansions"] = 25; }
+        // Match a partially typed final token in filenames and OCR text as well as exact terms.
+        var prefixMatch = new Dictionary<string, object?>
+        {
+            ["query"] = query.Query,
+            ["fields"] = new[] { "title^3", "fileName^2", "text" },
+            ["type"] = "bool_prefix",
+            ["operator"] = "and"
+        };
         var body = new
         {
             from = (query.Page - 1) * query.PageSize,
             size = query.PageSize,
             track_total_hits = true,
             _source = new[] { "documentId", "revision", "jobId" },
-            query = new { @bool = new { filter = new[] { new { term = new { isDeleted = false } } }, must = new[] { new { multi_match = match } } } },
+            query = new
+            {
+                @bool = new
+                {
+                    filter = new[] { new { term = new { isDeleted = false } } },
+                    must = new[]
+                    {
+                        new
+                        {
+                            @bool = new
+                            {
+                                should = new[] { new { multi_match = match }, new { multi_match = prefixMatch } },
+                                minimum_should_match = 1
+                            }
+                        }
+                    }
+                }
+            },
             sort = new object[] { new Dictionary<string, string> { ["_score"] = "desc" }, new { documentId = "asc" } },
             highlight = new { pre_tags = new[] { "" }, post_tags = new[] { "" }, fields = new { text = new { fragment_size = 200, number_of_fragments = 1 } } }
         };
