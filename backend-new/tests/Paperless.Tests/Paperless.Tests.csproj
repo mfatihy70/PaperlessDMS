@@ -1,0 +1,3 @@
+<!--
+  Test project. References: Core, Infrastructure, REST, Worker. Fakes instead of real DB.
+-->

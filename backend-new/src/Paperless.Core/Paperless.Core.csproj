@@ -1,0 +1,4 @@
+<!--
+  Class library: business logic. References NO other project.
+  Packages: Riok.Mapperly (build only), Microsoft.Extensions.Logging.Abstractions.
+-->

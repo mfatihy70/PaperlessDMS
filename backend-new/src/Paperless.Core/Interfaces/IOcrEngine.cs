@@ -1,0 +1,1 @@
+// ExtractText(fileBytes, contentType) -> string
