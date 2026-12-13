@@ -1,4 +1,1 @@
-<Solution>
-  <Folder Name="/src/" />
-  <Folder Name="/tests/" />
-</Solution>
+<Solution><Project Path="src/Core/Core.csproj"/><Project Path="src/Api/Api.csproj"/><Project Path="src/OcrWorker/OcrWorker.csproj"/><Project Path="src/Indexer/Indexer.csproj"/><Project Path="tests/Tests.csproj"/></Solution>
