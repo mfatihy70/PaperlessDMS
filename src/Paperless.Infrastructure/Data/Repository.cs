@@ -1,3 +1,1 @@
-// EF Core implementation of IRepository<T>.
-// SaveChangesAsync translates DbUpdateConcurrencyException and unique violations
-// into ConflictException.
+// EF implementation of IRepository<T>. Wraps DB errors in DataAccessException.

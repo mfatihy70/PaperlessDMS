@@ -1,6 +1,0 @@
-<!--
-  Class library: everything that talks to the outside world.
-  References: Paperless.Core.
-  Packages: Npgsql.EntityFrameworkCore.PostgreSQL, Microsoft.EntityFrameworkCore.Design,
-  Minio, RabbitMQ.Client, Microsoft.Extensions.Http, Microsoft.Extensions.Hosting.Abstractions.
--->

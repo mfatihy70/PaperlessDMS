@@ -1,2 +1,2 @@
-// TagResponseDto     Id, Name, Description
-// TagRequest         Name [Required, max 100], Description? [max 1000]   (create + update)
+// TagDto (response), SaveTagDto (create + update request),
+// AssignTagsDto (list of tag ids for one document).

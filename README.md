@@ -1,291 +1,76 @@
-# PaperlessDMS
-A Document management system for archiving documents in a FileStore, with automatic OCR (queue for OC-recognition), automatic summary generation (using Gen-AI), tagging and full text search (ElasticSearch).
+# Compact backend proposal
 
-## Backend architecture
+Placeholders only: every file contains comments describing what to write.
+This folder is not part of `Paperless.slnx`, so the current app, build and CI are unaffected.
 
-The backend follows Clean Architecture with compile-time dependencies directed toward the application core:
+## Four projects
 
-| Project | Responsibilities | Project dependencies |
-| --- | --- | --- |
-| `Paperless.Domain` | Framework-independent document, category, tag and processing entities | None |
-| `Paperless.Application` | Document/category/tag/summary use cases, application validation, mapping, DTOs and repository contracts | Domain |
-| `Paperless.Infrastructure` | EF Core/PostgreSQL, MinIO, RabbitMQ, Elasticsearch/Gemini adapters, outbox delivery and file cleanup | Application, Domain |
-| `Paperless.REST` | HTTP controllers, request validation, Swagger, exception translation and dependency wiring | Application, Infrastructure |
-| `Paperless.Worker` | Separate RabbitMQ consumer; verifies originals and recognizes text with Tesseract/Poppler | Application, Infrastructure |
-| `Paperless.Indexer` | Separate RabbitMQ consumer; indexes current OCR results and recovers the derived Elasticsearch index | Application, Infrastructure |
-| `Paperless.Summarizer` | Separate RabbitMQ consumer; summarizes saved OCR through Gemini and persists versioned results | Application, Infrastructure |
-
-```mermaid
-flowchart LR
-    REST[Paperless.REST] --> Application[Paperless.Application]
-    REST -->|composition root only| Infrastructure[Paperless.Infrastructure]
-    Worker[Paperless.Worker] --> Application
-    Worker -->|composition root only| Infrastructure
-    Indexer[Paperless.Indexer] --> Application
-    Indexer -->|composition root only| Infrastructure
-    Summarizer[Paperless.Summarizer] --> Application
-    Summarizer -->|composition root only| Infrastructure
-    Infrastructure --> Application
-    Infrastructure --> Domain[Paperless.Domain]
-    Application --> Domain
+```
+Paperless.REST ──┐
+                 ├──> Paperless.Infrastructure ──> Paperless.Core
+Paperless.Worker ┘        (REST and Worker also use Core directly)
 ```
 
-`Program.cs` is the composition root: it registers application services and infrastructure implementations.
-Controllers depend on application service interfaces; they do not access repositories or EF Core.
-Infrastructure implements repository interfaces declared by Application. Domain has no NuGet dependencies.
-Application uses Mapperly only at build time; neither project depends on ASP.NET Core or EF Core.
-The REST API, OCR worker, search indexer and GenAI summarizer run as separate processes and use the same application core.
+| Project | Question it answers |
+| --- | --- |
+| Core | What does the app do? (entities, DTOs, services, interfaces) |
+| Infrastructure | How do we talk to Postgres, MinIO, RabbitMQ, Elasticsearch, Tesseract, Gemini? |
+| REST | Which HTTP endpoints exist? |
+| Worker | What happens in the background? |
 
-### Response mapping
+## The one flow to understand
 
-Application uses Mapperly 4.3.1 to generate the document, category and file response mappings.
-The stateless `ResponseMapper` belongs to Application and is called by its services.
-It preserves nullable category names and derives `HasFile` from the metadata flag, storage key or legacy original bytes.
-Metadata responses contain no file bytes; downloads retain their existing content.
-
-Mapperly is a private build-time dependency excluded from runtime assets. The generated code is compiled
-into Application, so no Mapperly assembly or DI registration is needed at runtime.
-
-### Request and upload flow
-
-1. REST binds and validates HTTP input. `CreateCategoryDto` and `UpdateCategoryDto` remain HTTP request types.
-2. The controller converts `IFormFile` to a framework-independent `DocumentUpload` containing file metadata and a stream.
-   The controller owns and disposes that stream after the application service completes.
-3. Application validates input, reads uploads with a bounded 25 MiB limit, stores and reads back the original through
-   `IFileStorage`, then checks its SHA-256 before committing metadata. MinIO SDK code stays in Infrastructure.
-4. Infrastructure atomically persists metadata, claims the upload reservation, schedules OCR and queues retired-file cleanup through EF Core.
-   Response DTOs return through REST with the existing JSON contract. Unclaimed uploads are cleaned up after their lease expires.
-5. `ApplicationValidationException` identifies rejected fields without depending on HTTP. The REST exception handler
-   translates it to a 400 validation problem. Unexpected failures retain the standard 500 error response.
-
-Validation of request syntax belongs to REST; use-case rules are also checked in Application so another caller
-cannot bypass them. Database constraints remain configured in Infrastructure, rather than through EF attributes on entities.
-Response DTO XML documentation is generated in Application and loaded alongside REST documentation by Swagger.
-
-### Persistence and build decisions
-
-- New originals are stored in MinIO. PostgreSQL holds metadata, an immutable storage key, SHA-256 and cleanup jobs.
-  Existing PostgreSQL originals remain readable until explicitly copied, verified and purged by an operator.
-- `DatabaseInitializer` applies versioned EF Core migrations before the API accepts requests.
-  The initial migration creates a fresh schema or adopts a verified pre-migration schema in `public`.
-  It preserves existing rows and original bytes; unsupported schema differences stop startup.
-- Entity-to-response mapping is declared in `Application/Mapping/ResponseMapper.cs` and generated by Mapperly.
-- Uploads atomically save a processing job and outgoing message with their metadata. RabbitMQ transports the
-  message to the separate worker. It verifies the original, extracts digital text from PDF, DOCX, ODT and plain text,
-  OCRs scanned PDFs and PNG/JPEG images, then atomically saves text and status.
-  The status and text APIs work independently of Swagger UI.
-  The XML access-log batch remains open.
-- The REST Docker build context is the repository root so all four backend projects are available. Compose and the
-  container-publishing workflow use that context. The root `.dockerignore` excludes local build outputs and unrelated caches.
-
-Build from the repository root:
-
-```sh
-dotnet build Paperless.slnx
-docker build -f src/Paperless.REST/dockerfile -t paperless-rest:local .
+```
+POST /api/documents
+  DocumentService: MinIO -> Postgres (Pending) -> queue "ocr"
+    OcrConsumer: read file -> OCR -> Postgres (OcrDone) -> queues "indexing" and "summary"
+      IndexingConsumer: Elasticsearch
+      SummaryConsumer:  Gemini -> Postgres
 ```
 
-### File storage (MinIO)
+## Rules that keep it small
 
-```powershell
-docker compose up -d --build minio paperless-rest
-docker compose exec -T paperless-rest dotnet Paperless.REST.dll files status
-```
+1. Controllers only call services. Services only use interfaces.
+2. One `Document` table instead of separate job, text, summary and outbox tables.
+3. One Worker process with three consumers.
+4. Retry = requeue once, then dead-letter queue. `POST /{id}/retry` restarts by hand.
+5. Add a class only when a sprint requirement needs it.
 
-MinIO uses its own persistent `minio_data` volume and local ports 9000 (S3) and 9001 (storage administration).
-The private bucket is created on the first upload. Default local credentials are `paperless_minio` /
-`paperless_minio_password`; Compose supports overrides via `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`.
-The application uses opaque immutable keys rather than filenames. The API routes and metadata JSON remain the same.
+## What you give up (decide as a team)
 
-The MinIO community image is built locally from the pinned official source release, with an archive checksum.
-Docker provides the Go build environment. The upstream community repository is archived, so this is a reproducible
-local course setup rather than a claim of ongoing upstream maintenance.
+| Removed | Consequence |
+| --- | --- |
+| Outbox | If RabbitMQ is down during upload, the document is Failed until retried. A crash between save and publish leaves it Pending; retry fixes it. |
+| Leases and job tables | A message may be processed twice; the result is just overwritten. Very close concurrent replacements are not fully protected. |
+| SHA-256 verification, cleanup jobs | A failed delete can leave an unused file in MinIO. |
+| Search reconciler and reindex | A lost Elasticsearch volume needs a retry per document. |
+| Legacy file migration (`files` command) | Old data is not carried over. |
+| processing, indexing, summarization and summary endpoints | Status and summary are part of `DocumentDto`. |
 
-### Database migrations
+## Where the old code goes
 
-Migration files and the model snapshot live in `Paperless.Infrastructure/Persistence/Migrations`.
-The API applies pending migrations at startup; the EF CLI can also apply them explicitly.
-Back up an existing database before the first upgrade.
+| Old | New |
+| --- | --- |
+| Domain + Application | Core |
+| DocumentService, DocumentSearchService, DocumentProcessingService | DocumentService |
+| DocumentPreparation, PreparationWorker | OcrConsumer |
+| DocumentIndexing, SearchIndexWorker | IndexingConsumer |
+| DocumentSummarization, SummaryWorker | SummaryConsumer |
+| RabbitConsumerWorker, RabbitTransport | QueueConsumer, Queues, RabbitMqQueue |
+| 9 controllers | 3 controllers |
+| 3 exception handlers | ApiExceptionHandler |
+| RequestLoggingMiddleware | UseHttpLogging |
 
-The repository pins `dotnet-ef` in `.config/dotnet-tools.json`. From the repository root:
+## Suggested order (app should run after each step)
 
-```powershell
-dotnet tool restore
-$env:ConnectionStrings__DefaultConnection = "Host=localhost;Port=5432;Database=paperless_db;Username=paperless_user;Password=paperless_password"
-dotnet ef migrations list --project src/Paperless.Infrastructure
-```
+1. Models, repositories, CRUD services and controllers, tests (Sprint 1)
+2. MinIO storage and file upload
+3. RabbitMQ publisher and QueueConsumer (Sprint 3)
+4. OcrConsumer (Sprint 4)
+5. IndexingConsumer and search (Sprint 4)
+6. SummaryConsumer (Sprint 5)
+7. Switch over: delete old `src/` backend projects and tests, move these in, then update
+   `Paperless.slnx`, `docker-compose.yml`, `.github/workflows/ci-cd.yml` and the root README.
+   Create a fresh migration and run `docker compose down -v` (this erases local data).
 
-The design-time factory creates the context without starting the REST application.
-Schema inspection and migration generation do not apply migrations. The initial baseline
-deliberately blocks rollback to `0`, because it may have adopted pre-existing data.
-
-## API documentation (Swagger UI)
-
-Swagger UI is generated from the backend controllers and DTOs using Swashbuckle.
-It lists every current API operation, request and response fields, and response codes.
-Use **Try it out** to send requests to the running API. These requests operate on the application's database.
-
-### Docker
-
-Start the application with the existing Compose configuration:
-
-```sh
-docker compose up --build
-```
-
-- Dashboard: `http://localhost/`
-- Swagger UI through Nginx: `http://localhost/swagger/`
-- Direct backend Swagger UI: `http://localhost:8081/swagger/`
-- OpenAPI JSON: `http://localhost/swagger/v1/swagger.json`
-
-The dashboard navbar search queries recognized document text through Elasticsearch as well as titles and filenames.
-Search results can take a short time to appear while OCR and indexing workers process a new upload.
-
-Nginx forwards `/api/` and `/swagger/` to the backend, including the Swagger UI assets and OpenAPI JSON.
-`/swagger` redirects to `/swagger/`. The UI loads its OpenAPI document using a relative URL;
-API requests use the same origin, so no additional CORS configuration is needed.
-
-### Local development
-
-The backend requires the .NET 10 SDK and a reachable PostgreSQL database. For example,
-start the development services using `docker compose up -d --build db minio rabbitmq`, then run from the repository root in PowerShell:
-
-```powershell
-$env:ConnectionStrings__DefaultConnection = "Host=localhost;Port=5432;Database=paperless_db;Username=paperless_user;Password=paperless_password"
-dotnet run --project src/Paperless.REST --launch-profile http
-```
-
-Open `http://localhost:5252/swagger/`. The backend initializes its database before serving requests,
-so Swagger is available only after the database connection succeeds.
-Run the separate OCR worker to execute queued recognition jobs.
-
-To use the Angular dashboard locally, run in a second terminal:
-
-```sh
-cd src/Paperless.UI
-npm ci
-npm start
-```
-
-Open `http://localhost:4200/`. The Angular development proxy forwards `/api/**` and `/swagger`
-(including its subpaths) to `http://localhost:5252`. Swagger is available at `http://localhost:4200/swagger/`.
-Restart `npm start` after changing `proxy.conf.json`.
-
-### Current endpoints
-
-| Method | Path | Purpose | Success response |
-| --- | --- | --- | --- |
-| GET | `/api/Documents` | List document metadata | 200 |
-| GET | `/api/Documents/{id}` | Get document metadata | 200 |
-| POST | `/api/Documents` | Upload an original file and assign an optional category | 201 |
-| GET | `/api/Documents/{id}/file` | Download the original file | 200 |
-| PUT | `/api/Documents/{id}` | Replace the file and/or update its category | 204 |
-| DELETE | `/api/Documents/{id}` | Delete the document and its file | 204 |
-| GET | `/api/Documents/{id}/processing` | Read verification/OCR status without contacting storage or RabbitMQ | 200 |
-| POST | `/api/Documents/{id}/processing/retry` | Durably schedule a new job after failure or when missing | 202 |
-| GET | `/api/Documents/{id}/text` | Read persisted OCR text for the current original | 200 |
-| GET | `/api/Documents/search` | Ranked full-text search with optional spelling tolerance and pagination | 200 |
-| GET | `/api/Documents/{id}/indexing` | Read independent search-index status | 200 |
-| POST | `/api/Documents/{id}/indexing/retry` | Reschedule failed or missing indexing | 202 |
-| POST | `/api/Documents/search/reindex` | Reschedule the derived index from PostgreSQL without OCR | 202 |
-| GET | `/api/Documents/{id}/summary` | Read the persisted summary of the current original | 200 |
-| GET | `/api/Documents/{id}/summarization` | Read independent summary status and safe errors | 200 |
-| POST | `/api/Documents/{id}/summarization/retry` | Reschedule failed or missing summary generation after OCR | 202 |
-| GET | `/api/Documents/{id}/tags` | List assigned manual tags | 200 |
-| PUT | `/api/Documents/{id}/tags` | Atomically replace the complete tag assignment | 200 |
-| GET | `/api/Tags` | List tags | 200 |
-| POST | `/api/Tags` | Create a tag with a unique normalized name | 201 |
-| GET | `/api/Tags/{id}` | Read a tag | 200 |
-| PUT | `/api/Tags/{id}` | Replace tag name and description | 204 |
-| DELETE | `/api/Tags/{id}` | Delete a tag and assignments, preserving documents | 204 |
-| GET | `/api/Categories` | List categories | 200 |
-| GET | `/api/Categories/{id}` | Get a category | 200 |
-| POST | `/api/Categories` | Create a category | 201 |
-| PUT | `/api/Categories/{id}` | Replace the category name and description | 204 |
-| DELETE | `/api/Categories/{id}` | Delete the category, preserving its documents | 204 |
-
-### Uploads and downloads
-
-Document POST and PUT requests use **multipart/form-data**, not JSON:
-
-- `file`: required on POST; optional on PUT. All file types are currently accepted up to **25 MiB** per file.
-- `categoryId`: an existing positive category ID. Omit it or send an empty value to leave the document unassigned.
-- On PUT, omitting `file` preserves the existing file. Omitting `categoryId` or sending an empty value **removes**
-  the current category assignment.
-
-Title, file name, media type and size are derived from the uploaded file. There is no separate editable title field.
-New original bytes are stored in MinIO and verified against their SHA-256 on download. GET `/api/Documents/{id}/file`
-returns the stored media type and attachment file name. Legacy PostgreSQL originals remain readable during migration.
-Records without an original return 404. Storage outages return 503; missing or damaged referenced objects return 502
-unless a verified retained database copy can serve the request. Concurrent document changes return 409.
-
-Deleting metadata durably queues deletion of the old object. Cleanup is attempted immediately and retried by the API's
-background worker if needed; an outage does not leave deletion dependent on a browser retry. Replacing an original
-uses a new key and commits its metadata before retiring the old object.
-The metadata response includes `hasFile` to indicate file availability.
-
-The backend and Nginx `/api/` proxy allow **27 MiB for the entire request**, including multipart overhead.
-A file above 25 MiB within that request limit returns 400; an entire request above 27 MiB returns 413.
-When Nginx rejects a request before it reaches ASP.NET Core, its 413 response uses Nginx's default response format.
-
-### Categories and errors
-
-Category POST and PUT requests use JSON, for example:
-
-```json
-{
-  "name": "Invoices",
-  "description": "Incoming invoices"
-}
-```
-
-Category names must contain non-whitespace characters and be at most 100 characters long.
-Names are trimmed before storage. A null description removes the existing description on PUT.
-Deleting a category sets `categoryId` to null on its documents; the documents and file bytes remain stored.
-Successful POST requests return 201 and a `Location` header pointing to the created resource's individual endpoint.
-
-- **400**: malformed input, missing/invalid fields, nonpositive IDs, invalid files or an unknown category assignment.
-  ASP.NET Core returns `application/problem+json` with `status`, `title` and an `errors` object keyed by field name.
-- **404**: a positive ID does not identify an existing resource, or the document has no stored file.
-- **413**: the entire upload request is too large.
-- **415**: the endpoint does not support the request's content type.
-- **500**: an unexpected server error. ASP.NET Core returns Problem Details without exposing exception messages to clients.
-
-Request-specific `traceId` values in MVC problem responses help correlate failures with backend logs.
-Text extraction supports digitally born PDF, DOCX, ODT and plain-text files. Scanned PDFs and PNG/JPEG images use OCR.
-Recognized text is stored in PostgreSQL and returned by the text endpoint;
-409 means no current result is available. Check the processing endpoint until `OcrCompleted` or `Failed`.
-Other uploaded file types remain downloadable and produce an `UnsupportedDocumentFormat` processing failure.
-Full-text search uses a separate Elasticsearch indexer; search candidates are validated against current PostgreSQL documents.
-AI summaries run after OCR through a separate worker; manual tags have their own CRUD and assignment endpoints.
-GenAI is disabled by default. Copy `.env.example` to a local `.env`, set `GEMINI_API_KEY` and `GENAI_ENABLED=true`,
-then run `docker compose up -d --force-recreate paperless-summarizer`. Enabling it also processes existing queued OCR results.
-The provider receives OCR text, while the API reads only persisted results. Tags do not require a provider connection.
-The XML access-log batch is the remaining planned backend package.
-New controller actions are automatically included in Swagger; add XML comments and `ProducesResponseType`
-attributes to describe them. The OpenAPI document is generated as JSON; no separate OpenAPI YAML is maintained.
-
-### Verification
-
-```sh
-dotnet test Paperless.slnx
-```
-
-The existing backend suite includes controller/service checks and Swagger integration checks.
-The Swagger checks start the actual application with an in-memory HTTP test server and bypass database
-initialization, so PostgreSQL is not required for them. This does not verify PostgreSQL persistence or Nginx.
-
-To verify the actual application manually, start the backend, database and MinIO, open Swagger, and use **Try it out**:
-
-1. POST a category. Follow its `Location` header and confirm the category is returned.
-2. POST a document using the file picker and the returned category ID. Download it through the file endpoint.
-3. PUT the category with a new name; confirm the document metadata shows the new category name.
-4. PUT the document with an optional replacement file; download and compare the result.
-5. DELETE the category. Confirm the document still exists, its category is null and its file remains downloadable.
-6. DELETE the document; subsequent metadata/file GET requests should return 404.
-7. Try a blank category name, a name longer than 100 characters, an unknown category assignment,
-   and IDs such as 0, -1 or `abc`. Confirm these produce 400 validation problems rather than 500 errors.
-
-Use `http://localhost/swagger/` to include Nginx in the check, or `http://localhost:8081/swagger/`
-to access the containerized backend directly. Swagger remains enabled in every environment,
-matching the existing configuration.
+The UI in `src/Paperless.UI` stays as it is: the endpoints and fields it uses are kept.

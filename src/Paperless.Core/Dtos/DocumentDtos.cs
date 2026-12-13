@@ -1,11 +1,8 @@
-// PURPOSE: what goes over HTTP for documents. Property names must stay exactly like this
-// (the Angular UI reads them). Add XML <summary> comments so Swagger describes every field.
-//
-// DocumentResponseDto (record)
-//   Id, Title, FileName, ContentType, FileSizeBytes, CreatedAt,
-//   CategoryId?, CategoryName?, HasFile (= StorageKey is not null)
-// DocumentUpload (record)          FileName, ContentType?, Length, Stream Content  (no ASP.NET types)
-// DocumentFileDto (record)         FileName, ContentType, byte[] Content
-// DocumentTextDto                  DocumentId, JobId, Text, HasText (computed: not blank),
-//                                  Language, PageCount, ExtractedAt
-// AssignTagsRequest                int[] TagIds   [Required, MaxLength(50)]
+// What the API returns for documents. Never expose entities directly.
+// DocumentDto        : id, title, fileName, contentType, fileSizeBytes, createdAt,
+//                      categoryId, categoryName, hasFile, status, summary, tags
+// DocumentUpload     : fileName, contentType, length, Stream (no ASP.NET types here)
+// DocumentFileDto    : fileName, contentType, content
+// DocumentTextDto    : text, hasText                    (the UI needs both names)
+// SearchResultDto    : items, isPartial (always false)  (the UI reads it)
+// SearchHitDto       : document, score, snippet

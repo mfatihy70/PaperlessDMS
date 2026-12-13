@@ -1,4 +1,2 @@
-// Generic repository (repository pattern, Sprint 1), used directly for Category and Tag:
-//   GetAllAsync(), GetByIdAsync(id), AddAsync(entity), Update(entity), Delete(entity),
-//   SaveChangesAsync()
-// All async methods take a CancellationToken.
+// Generic repository: GetAll, GetById, Add, Update, Delete (each saves itself).
+// Used as is for Category and Tag.

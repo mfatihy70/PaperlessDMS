@@ -1,1 +1,1 @@
-//   ExtractAsync(bytes) -> OcrExtraction(Text, PageCount, Language)
+// ExtractText(fileBytes, contentType) -> string

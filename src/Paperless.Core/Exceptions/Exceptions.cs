@@ -1,11 +1,6 @@
-// PURPOSE: all layer-specific exceptions (Sprint 3). Infrastructure wraps library errors in these.
-// Messages must be safe to show to API clients.
-//
-//   InputValidationException(field, message)        -> 400 validation problem, keyed by field
-//   ConflictException(message)                      -> 409
-//   StorageUnavailableException                     -> 503
-//   StorageIntegrityException                       -> 502  (file missing, wrong size or hash)
-//   SearchException(code, message, retryable)       -> retryable ? 503 : 502
-//   QueueException                                  -> never reaches the client (see DocumentService)
-//   OcrException(code, message, retryable)          -> Worker only
-//   SummaryException(code, message, retryable)      -> Worker only
+// All layer-specific exceptions in one place (Sprint 3).
+// InputValidationException (field, message)  -> HTTP 400
+// DataAccessException                         -> HTTP 500
+// StorageException, QueueException, SearchException -> HTTP 503
+// OcrException, SummaryException              -> only used in the Worker
+// Infrastructure catches library exceptions and wraps them in these.

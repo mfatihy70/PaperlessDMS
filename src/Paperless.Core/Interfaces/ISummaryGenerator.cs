@@ -1,1 +1,1 @@
-//   GenerateAsync(text) -> SummaryGeneration(Text, Language, Provider, Model?)
+// Summarize(text) -> string
